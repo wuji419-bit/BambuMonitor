@@ -82,3 +82,9 @@ test('preload account change subscription can be removed', () => {
   assert.deepEqual(values, [{ accounts: [] }]);
   assert.equal(listeners.has('accounts-changed'), false);
 });
+
+test('preload exposes a read-only camera launch intent without accepting a renderer-supplied name', async () => {
+  const { api, invokes } = loadPreload();
+  await api.camera.takeStartupPrinterName('renderer-supplied input is ignored');
+  assert.deepEqual(invokes, [['camera-take-startup-printer', undefined]]);
+});

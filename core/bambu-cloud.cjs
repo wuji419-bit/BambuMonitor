@@ -1,4 +1,5 @@
 const { extractBambuUsername } = require('./bambu-token.cjs');
+const requestTimeoutHelpers = import('./request-timeout.js');
 
 const BAMBU_API = Object.freeze({
   LOGIN: 'https://api.bambulab.cn/v1/user-service/user/login',
@@ -71,7 +72,7 @@ function translateBambuError(errorMsg) {
   return message;
 }
 
-function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
+function createBambuCloudClient({ fetchImpl = global.fetch, logger, requestTimeoutMs = 15000 } = {}) {
   if (typeof fetchImpl !== 'function') {
     throw new TypeError('Bambu Cloud client requires fetch');
   }
@@ -117,14 +118,22 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
     throw new BambuCloudError(String(message), response.status);
   };
 
+  const requestJson = async (url, options, skipSuccessfulBody = false) => {
+    const { withRequestTimeout } = await requestTimeoutHelpers;
+    return withRequestTimeout(async (signal) => {
+      const response = await fetchImpl(url, { ...options, signal });
+      const data = skipSuccessfulBody && response.ok ? null : await readJson(response);
+      return { response, data };
+    }, { signal: options.signal, timeoutMs: requestTimeoutMs });
+  };
+
   async function loginPassword({ account, password }) {
     try {
-      const response = await fetchImpl(BAMBU_API.LOGIN, {
+      const { response, data } = await requestJson(BAMBU_API.LOGIN, {
         method: 'POST',
         headers: getBambuHeaders(),
         body: JSON.stringify({ account, password, apiError: '' }),
       });
-      const data = await readJson(response);
       logHttp('bambu-cloud.login-password', response.status);
 
       if (data.accessToken) {
@@ -159,11 +168,11 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
       const body = isEmail
         ? { email: normalizedAccount, type: 'codeLogin' }
         : { phone: normalizedAccount, type: 'codeLogin' };
-      const response = await fetchImpl(url, {
+      const { response, data } = await requestJson(url, {
         method: 'POST',
         headers: getBambuHeaders(),
         body: JSON.stringify(body),
-      });
+      }, true);
       logHttp('bambu-cloud.request-verify-code', response.status);
 
       if (response.ok) {
@@ -173,7 +182,6 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
         };
       }
 
-      const data = await readJson(response);
       return { success: false, error: translateBambuError(data.error) || '发送验证码失败' };
     } catch (error) {
       if (error instanceof MalformedBambuResponseError) {
@@ -196,12 +204,11 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
         body.loginType = 'phone';
       }
 
-      const response = await fetchImpl(BAMBU_API.LOGIN, {
+      const { response, data } = await requestJson(BAMBU_API.LOGIN, {
         method: 'POST',
         headers: getBambuHeaders(),
         body: JSON.stringify(body),
       });
-      const data = await readJson(response);
       logHttp('bambu-cloud.login-code', response.status);
 
       if (data.accessToken) {
@@ -231,7 +238,7 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
     if (tokenUsername) return tokenUsername;
 
     try {
-      const response = await fetchImpl(BAMBU_API.PREFERENCE, {
+      const { response, data } = await requestJson(BAMBU_API.PREFERENCE, {
         method: 'GET',
         signal,
         headers: {
@@ -239,7 +246,6 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
           Authorization: `Bearer ${accessToken}`,
         },
       });
-      const data = await readJson(response);
       logHttp('bambu-cloud.get-username', response.status);
       throwIfTokenInvalid(response, data);
       return data?.uid ? `u_${data.uid}` : '';
@@ -252,7 +258,7 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
 
   async function listDevices(accessToken, { signal } = {}) {
     try {
-      const response = await fetchImpl(BAMBU_API.BIND, {
+      const { response, data } = await requestJson(BAMBU_API.BIND, {
         method: 'GET',
         signal,
         headers: {
@@ -260,7 +266,6 @@ function createBambuCloudClient({ fetchImpl = global.fetch, logger } = {}) {
           Authorization: `Bearer ${accessToken}`,
         },
       });
-      const data = await readJson(response);
       const devicePayload = data?.devices;
       const deviceCount = Array.isArray(devicePayload) ? devicePayload.length : 0;
       logHttp('bambu-cloud.list-devices', response.status, deviceCount);

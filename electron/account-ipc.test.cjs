@@ -61,12 +61,13 @@ test('registers the complete renderer-safe desktop account contract', () => {
     ACCOUNT_IPC_CHANNELS.reauthenticate,
     ACCOUNT_IPC_CHANNELS.remove,
     ACCOUNT_IPC_CHANNELS.refresh,
+    ACCOUNT_IPC_CHANNELS.updateAddress,
   ]);
 });
 
 test('reconciles changed and removed private connection sources before publishing the snapshot', async () => {
   let fingerprints = { SERIAL: 'old', REMOVED: 'removed' };
-  const snapshot = { accounts: [], accountStates: [], devices: [] };
+  const snapshot = { accounts: [], accountStates: [], devices: [{ dev_id: 'SERIAL' }] };
   const harness = createIpcHarness({
     getConnectionFingerprints: () => ({ ...fingerprints }),
     async reauthenticate() {
@@ -83,6 +84,7 @@ test('reconciles changed and removed private connection sources before publishin
   }]);
   assert.deepEqual(harness.operationOrder, ['reconcile', 'emit']);
   assert.equal(harness.emitted.length, 1);
+  assert.deepEqual(harness.emitted[0].payload.reconnectSerials, ['SERIAL']);
 });
 
 test('projects malicious runtime results to public account and device fields', async () => {
@@ -207,6 +209,7 @@ test('resolves serial-only MQTT and camera payloads while retaining legacy expli
     },
     resolveCameraPayload(payload) {
       calls.push(['camera', payload]);
+      if (payload.serialNumber === 'LEGACY') return null;
       return {
         serialNumber: 'SERIAL', ip: '192.168.1.50', accessCode: 'private-code', name: 'P1S',
       };
@@ -225,16 +228,16 @@ test('resolves serial-only MQTT and camera payloads while retaining legacy expli
   assert.deepEqual(calls, [
     ['mqtt', { serialNumber: 'serial' }],
     ['camera', { serialNumber: 'serial' }],
-    ['camera', { serialNumber: 'serial', ip: '10.0.0.8' }],
+    ['camera', { serialNumber: 'serial' }],
   ]);
 
   const legacyMqtt = { serialNumber: 'SERIAL', mode: 'local', ip: '10.0.0.2', accessCode: 'legacy-code' };
-  const legacyCamera = { serialNumber: 'SERIAL', ip: '10.0.0.2', accessCode: 'legacy-code' };
+  const legacyCamera = { serialNumber: 'LEGACY', ip: '10.0.0.2', accessCode: 'legacy-code' };
   assert.deepEqual(resolveManagedMqttPayload(getRuntime, legacyMqtt), legacyMqtt);
   assert.deepEqual(resolveManagedCameraPayload(getRuntime, legacyCamera), legacyCamera);
   assert.notEqual(resolveManagedMqttPayload(getRuntime, legacyMqtt), legacyMqtt);
   assert.notEqual(resolveManagedCameraPayload(getRuntime, legacyCamera), legacyCamera);
   assert.deepEqual(resolveManagedMqttPayload(getRuntime, {}), {});
   assert.deepEqual(resolveManagedCameraPayload(getRuntime, {}), {});
-  assert.equal(runtimeReads, 3);
+  assert.equal(runtimeReads, 5);
 });

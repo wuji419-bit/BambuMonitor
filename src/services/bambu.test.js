@@ -433,3 +433,137 @@ test('older connect completion cannot overwrite a newer attempt for the same ser
     mqtt.restore();
   }
 });
+
+test('managed cloud inventory seeds the first callback and uses the route returned by IPC', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const updates = [];
+  const pending = client.connectCloud({
+    serialNumber: 'A', initialPrinter: { dev_id: 'A', print_status: 'RUNNING', hasLocalAddress: true },
+    onUpdate: (printer) => updates.push(printer),
+  });
+  assert.equal(updates[0].jobStatus, 'printing');
+  assert.equal(updates[0].jobStatusSource, 'cloud');
+  assert.equal(updates[0].progress, null);
+  mqtt.connectCalls[0].resolve({ success: true, serialNumber: 'A', mode: 'local' });
+  await pending;
+  assert.equal(updates.at(-1).connectionMode, 'local');
+  assert.equal(updates.at(-1).statusSource, 'local');
+  assert.equal(updates.at(-1).jobStatusSource, 'cloud');
+  assert.equal(updates.at(-1).connectionState, 'online');
+});
+
+test('an inventory sync updates an existing client without emitting, changing ownership, or reconnecting', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const updates = [];
+  const callback = (printer) => updates.push(printer);
+  const pending = client.connectCloud({
+    serialNumber: 'A', authToken: 'fixture', initialPrinter: { name: 'Old', printStatus: 'IDLE' }, onUpdate: callback,
+  });
+  const owner = client.printerOwners.get('A');
+  const callbackOwner = client.callbackOwners.get('A');
+  const beforeSync = updates.length;
+  assert.equal(client.syncInventory([
+    { dev_id: 'A', name: 'New', printStatus: 'PRINTING', accountIds: ['a'], accountLabels: ['Lab'] },
+    { dev_id: 'B', printStatus: 'PAUSE' },
+  ]), undefined);
+  assert.equal(client.printers.has('B'), false);
+  assert.equal(client.printerOwners.get('A'), owner);
+  assert.equal(client.callbackOwners.get('A'), callbackOwner);
+  assert.equal(client.callbacks.get('A'), callback);
+  assert.equal(updates.length, beforeSync);
+  assert.equal(mqtt.connectCalls.length, 1);
+  mqtt.emitTelemetry('A', { print: { nozzle_temper: 211 } });
+  mqtt.connectCalls[0].resolve({ success: true, serialNumber: 'A' });
+  await pending;
+  const latest = updates.at(-1);
+  assert.equal(latest.name, 'New');
+  assert.deepEqual(latest.accountLabels, ['Lab']);
+  assert.equal(latest.jobStatus, 'printing');
+  assert.equal(latest.progress, null);
+  assert.equal(latest.temperature.nozzle, 211);
+});
+
+test('switching to LAN retains the task and measurements before and after connection acknowledgement', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const cloud = client.connectCloud({
+    serialNumber: 'A', authToken: 'fixture', initialPrinter: { printStatus: 'IDLE' },
+  });
+  mqtt.connectCalls[0].resolve({ success: true });
+  await cloud;
+  mqtt.emitTelemetry('A', { print: { gcode_state: 'RUNNING', mc_percent: 42, nozzle_temper: 215 } });
+  const updates = [];
+  const lan = client.connectLocal('192.0.2.2', 'fixture', 'A', (printer) => updates.push(printer), 'A', { printStatus: 'IDLE' });
+  mqtt.connectCalls[1].resolve({ success: true });
+  await lan;
+  for (const state of updates) {
+    assert.equal(state.connectionMode, 'local');
+    assert.equal(state.jobStatus, 'printing');
+    assert.equal(state.progress, 42);
+    assert.equal(state.temperature.nozzle, 215);
+  }
+});
+
+test('a new LAN connection waits for a job without inventing progress', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const pending = client.connectLocal('192.0.2.2', 'fixture', 'A', () => {});
+  mqtt.connectCalls[0].resolve({ success: true });
+  await pending;
+  const [printer] = client.getAllPrinters();
+  assert.equal(printer.jobStatus, '');
+  assert.equal(printer.progress, null);
+  assert.equal(printer.status, 'connected');
+});
+
+test('a new connection during sign-out cannot seed itself from the retiring printer', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const first = client.connectCloud({
+    serialNumber: 'A', authToken: 'old', initialPrinter: { dev_id: 'A', accountIds: ['old'], printStatus: 'RUNNING' },
+  });
+  mqtt.connectCalls[0].resolve({ success: true });
+  await first;
+  mqtt.emitTelemetry('A', { print: { gcode_state: 'RUNNING', mc_percent: 61, gcode_file: 'old-job.3mf' } });
+  const oldSessionUpdates = [];
+  client.setGlobalUpdateCallback((printer) => oldSessionUpdates.push(printer));
+  const beforeSignOut = oldSessionUpdates.length;
+  const ending = client.disconnect();
+  const next = client.connectLocal('192.0.2.2', 'fixture', 'A', () => {});
+  mqtt.connectCalls[1].resolve({ success: true });
+  mqtt.disconnectAllCalls[0].resolve({ success: true });
+  await Promise.all([next, ending]);
+  const [printer] = client.getAllPrinters();
+  assert.equal(printer.jobStatus, '');
+  assert.equal(printer.progress, null);
+  assert.ok(!printer.filename && !printer.accountIds);
+  assert.equal(oldSessionUpdates.length, beforeSignOut);
+});
+
+test('a replacement LAN subscription can use fresh inventory before it receives its own job report', async (t) => {
+  const mqtt = installDeferredMqttApi();
+  const client = new BambuClient();
+  t.after(() => { client.stopCountdownTimer(); mqtt.restore(); });
+  const first = client.connectCloud({ serialNumber: 'A', authToken: 'fixture', initialPrinter: { printStatus: 'IDLE' } });
+  mqtt.connectCalls[0].resolve({ success: true });
+  await first;
+  mqtt.emitTelemetry('A', { print: { gcode_state: 'FINISH', mc_percent: 100 } });
+  const next = client.connectLocal('192.0.2.2', 'fixture', 'A', () => {});
+  mqtt.connectCalls[1].resolve({ success: true });
+  await next;
+  assert.equal(client.getAllPrinters()[0].jobStatus, 'finished');
+  mqtt.emitTelemetry('A', { print: { bed_temper: 55 } });
+  client.syncInventory([{ dev_id: 'A', print_status: 'RUNNING' }]);
+  const [printer] = client.getAllPrinters();
+  assert.equal(printer.jobStatus, 'printing');
+  assert.equal(printer.jobStatusSource, 'cloud');
+  assert.equal(printer.progress, null);
+  assert.equal(printer.temperature.bed, 55);
+});

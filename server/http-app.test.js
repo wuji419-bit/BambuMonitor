@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import WebSocket from 'ws';
 
+import { createCameraSourceManager } from './camera-source-manager.js';
 import { createDeviceRuntime } from './device-runtime.js';
 import { createHttpApp } from './http-app.js';
 
@@ -1158,6 +1159,38 @@ test('notification tests use server-side settings and unsupported mode is explic
   })).response.status, 501);
 });
 
+test('camera frame HTTP exposes the matching opaque revision for waiting and cached JPEG bytes', async (t) => {
+  let latest = null;
+  let deliver;
+  const cameraManager = {
+    configure() { return true; },
+    acquire() { return () => {}; },
+    getLatestFrame: () => latest?.frame ?? null,
+    getLatestFrameRecord: () => latest,
+    subscribe(_serial, listener) { deliver = listener; return () => {}; },
+  };
+  const harness = createHarness({ cameraManager });
+  const base = await startHarness(harness);
+  t.after(() => harness.app.close());
+  const path = '/api/cameras/SERIAL_A/frame';
+  const headers = { Cookie: cookie() };
+  const waiting = request(base, path, { headers });
+  await waitFor(() => Boolean(deliver), 'waiting frame callback');
+  latest = { frame: JPEG, frameId: 'first-frame' };
+  deliver(latest.frame, latest.frameId);
+  const first = await waiting;
+  assert.equal(first.response.headers.get('x-bambu-frame-id'), latest.frameId);
+  assert.deepEqual(first.bytes, JPEG);
+  const cached = await request(base, path, { headers });
+  assert.equal(cached.response.headers.get('x-bambu-frame-id'), latest.frameId);
+  assert.deepEqual(cached.bytes, JPEG);
+
+  latest = { frame: Buffer.from([0xff, 0xd8, 0x03, 0xff, 0xd9]), frameId: 'second-frame' };
+  const next = await request(base, path, { headers });
+  assert.equal(next.response.headers.get('x-bambu-frame-id'), latest.frameId);
+  assert.deepEqual(next.bytes, latest.frame);
+});
+
 test('camera frame auth, origin, timeout, cleanup, latest frame, and four-per-second rate are enforced', async (t) => {
   const timers = createManualTimers();
   const harness = createHarness({ timers, limits: { frameWaitMs: 4_000, frameRate: { limit: 4, windowMs: 1_000, maxKeys: 100 } } });
@@ -1363,6 +1396,117 @@ async function heldStream(base, serial = 'SERIAL_A', id = SESSION_ID) {
     req.end();
   });
 }
+
+test('real gateway cuts over the same URL from A to silent B before any new frame', { timeout: 5000 }, async (t) => {
+  const upstreams = [];
+  const gatewayTimers = createManualTimers();
+  const sourceTimers = createManualTimers();
+  let now = 100_000;
+  let address = '192.0.2.10';
+  class ChamberFixture extends EventEmitter {
+    constructor({ host }) {
+      super();
+      this.host = host;
+      upstreams.push(this);
+    }
+    start() {}
+    stop() { this.stopped = true; }
+  }
+  const manager = createCameraSourceManager({
+    ChamberImageStreamImpl: ChamberFixture, timers: sourceTimers, idleStopMs: 20_000,
+    now: () => now, random: () => 0,
+  });
+  const harness = createHarness({
+    cameraManager: manager, timers: gatewayTimers,
+    limits: { frameWaitMs: 4_000, streamsPerCamera: 1 },
+  });
+  harness.deviceRuntime.getCameraConfig = (serial) => ({
+    serialNumber: serial, name: 'Fixture', model: 'P1S', ip: address, accessCode: 'synthetic-only',
+  });
+  const base = await startHarness(harness);
+  t.after(async () => {
+    await harness.app.close();
+    await manager.shutdown();
+  });
+  const headers = { Cookie: cookie() };
+  const framePath = '/api/cameras/SERIAL_A/frame';
+  const sourceHeader = 'x-bambu-source-id';
+  const refs = () => manager.inspect()[0]?.refs;
+  const open = async () => {
+    const { response } = await heldStream(base);
+    response.on('error', () => {});
+    t.after(() => response.destroy());
+    assert.equal(response.statusCode, 200);
+    return response;
+  };
+
+  const a = await open();
+  const sourceA = a.headers[sourceHeader];
+  assert.match(sourceA, /^[0-9a-f-]{36}$/i);
+  assert.equal(upstreams.length, 1);
+  const unauthorized = await request(base, framePath);
+  assert.equal(unauthorized.response.status, 401);
+  assert.equal(unauthorized.response.headers.get(sourceHeader), null);
+  const queried = await request(base, framePath + '?frame=1', { headers });
+  assert.equal(queried.response.status, 400);
+  assert.equal(queried.response.headers.get(sourceHeader), null);
+  const dataA = once(a, 'data');
+  upstreams[0].emit('frame', JPEG);
+  assert.ok((await dataA)[0].includes(JPEG));
+  const cachedA = await request(base, framePath, { headers });
+  assert.equal(cachedA.response.headers.get(sourceHeader), sourceA);
+  assert.ok(cachedA.response.headers.get('x-bambu-frame-id'));
+  assert.deepEqual(cachedA.bytes, JPEG);
+
+  now += 10_001;
+  const waitingA = request(base, framePath, { headers });
+  await waitFor(() => refs() === 3, 'old stream and pending snapshot leases');
+  const closedA = new Promise((resolve) => a.once('close', resolve));
+  address = '192.0.2.11';
+  const b = await open();
+  await closedA;
+  const sourceB = b.headers[sourceHeader];
+  assert.match(sourceB, /^[0-9a-f-]{36}$/i);
+  assert.notEqual(sourceB, sourceA);
+  assert.equal(upstreams[0].stopped, true);
+  assert.equal(upstreams[1].host, address);
+  assert.equal(manager.inspect()[0].hasFrame, false);
+  const replaced = await waitingA;
+  assert.equal(replaced.response.status, 409);
+  assert.equal(replaced.body.error.code, 'CAMERA_SOURCE_CHANGED');
+  assert.equal(replaced.response.headers.get(sourceHeader), sourceB);
+  assert.equal(replaced.response.headers.get('x-bambu-frame-id'), null);
+  assert.equal(refs(), 1);
+
+  const pendingB = request(base, framePath, { headers });
+  await waitFor(() => refs() === 3, 'replacement pending snapshot');
+  upstreams[1].emit('close');
+  sourceTimers.runTimeout(1000);
+  assert.equal(upstreams[2].host, address);
+  gatewayTimers.runTimeout(4000);
+  const timeout = await pendingB;
+  assert.equal(timeout.response.status, 504);
+  assert.equal(timeout.response.headers.get(sourceHeader), sourceB);
+  assert.equal(refs(), 1);
+  const dataB = once(b, 'data');
+  const jpegB = Buffer.from([0xff, 0xd8, 0x31, 0xff, 0xd9]);
+  upstreams[2].emit('frame', jpegB);
+  assert.ok((await dataB)[0].includes(jpegB));
+  const cachedB = await request(base, framePath, { headers });
+  assert.equal(cachedB.response.headers.get(sourceHeader), sourceB);
+  assert.notEqual(cachedA.response.headers.get('x-bambu-frame-id'), cachedB.response.headers.get('x-bambu-frame-id'));
+  assert.deepEqual(cachedB.bytes, jpegB);
+
+  b.destroy();
+  await waitFor(() => refs() === 0, 'replacement stream closed');
+  sourceTimers.runTimeout(20_000);
+  assert.equal(upstreams[2].stopped, true);
+  const reopenedB = await open();
+  assert.equal(reopenedB.headers[sourceHeader], sourceB);
+  assert.equal(upstreams[3].host, address);
+  reopenedB.destroy();
+  await waitFor(() => refs() === 0, 'idle reconnect stream closed');
+});
 
 test('camera streams cap before acquire, share one source, replace closed slots, and clean every lease', async (t) => {
   const harness = createHarness({ limits: { streamsPerCamera: 4, streamsGlobal: 20 } });

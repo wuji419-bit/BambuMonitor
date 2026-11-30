@@ -1,7 +1,8 @@
 import { createRequire } from 'node:module';
 
 import { isValidPrinterAddress } from '../src/utils/printerAddress.js';
-import { normalizeSerial } from '../src/utils/printerSync.js';
+import { clearJobMetricObservations, getCloudJobStatus, normalizeCloudPrinter, normalizeSerial, retireMqttJob } from '../src/utils/printerSync.js';
+import { reconcilePrinterInventory } from '../src/utils/deviceInventory.js';
 import { applyPrinterTelemetry } from '../src/utils/printerTelemetry.js';
 import { projectPublicDevice } from './public-device.js';
 import {
@@ -28,13 +29,14 @@ function readCloudDevice(cloudDevice) {
     model: text(cloudDevice?.model ?? cloudDevice?.dev_model_name),
     accessCode: text(cloudDevice?.accessCode ?? cloudDevice?.dev_access_code),
     online: cloudDevice?.online,
+    printStatus: getCloudJobStatus(cloudDevice),
   };
 }
 
-function createInitialDevice(cloudDevice, cached = {}) {
-  const name = text(cached.name) || cloudDevice.name;
-  const model = text(cached.model) || cloudDevice.model;
-  const device = {
+function mergeCloudDevice(existing, cloudDevice, cached) {
+  const name = text(cached.name) || cloudDevice.name || existing?.name;
+  const model = text(cached.model) || cloudDevice.model || existing?.model;
+  const device = normalizeCloudPrinter({
     dev_id: cloudDevice.serialNumber,
     name,
     model,
@@ -43,25 +45,21 @@ function createInitialDevice(cloudDevice, cached = {}) {
     connectionMode: 'cloud',
     connectionState: cloudDevice.online === false ? 'offline' : 'connecting',
     statusSource: 'cloud',
-    status: 'idle', jobStatus: 'idle', progress: 0, timeLeft: '--',
+    printStatus: cloudDevice.printStatus, timeLeft: '--',
     temperature: { ...EMPTY_TEMPERATURE }, fan: 0, speed: 100, layer: '', filename: '', errorMsg: '',
-  };
+  });
   if (isValidPrinterAddress(cached.ip)) device.ip = text(cached.ip);
-  return device;
-}
-
-function mergeCloudDevice(existing, cloudDevice, cached) {
-  if (!existing) return createInitialDevice(cloudDevice, cached);
-  const next = {
-    ...existing,
-    dev_id: cloudDevice.serialNumber,
-    name: text(cached.name) || cloudDevice.name || existing.name,
-    model: text(cached.model) || cloudDevice.model || existing.model,
-    dev_model_name: text(cached.model) || cloudDevice.model || existing.dev_model_name,
-    cloudOnline: cloudDevice.online,
-  };
-  if (isValidPrinterAddress(cached.ip)) next.ip = text(cached.ip);
-  return next;
+  if (!existing) return device;
+  const [merged] = reconcilePrinterInventory([existing], [device]);
+  if (!cloudDevice.printStatus && merged.jobStatusSource === 'cloud') {
+    // None of the still-bound accounts owns the previous cloud fallback.
+    merged.status = merged.connectionState === 'online' ? 'connected' : device.status;
+    merged.jobStatus = '';
+    clearJobMetricObservations(merged);
+    delete merged.jobStatusSource;
+    delete merged.lastJobStatus;
+  }
+  return merged;
 }
 
 function getDiscoveryFunction(discovery) {
@@ -227,6 +225,7 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
     const connection = buildConnection(record);
     if (!connection) {
       if (fingerprints.has(record.serialNumber)) void disconnect(record.serialNumber);
+      record.device = retireMqttJob(record.device);
       record.device.connectionMode = 'cloud';
       record.device.statusSource = 'cloud';
       record.device.connectionState = 'error';
@@ -236,11 +235,13 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
     record.device.connectionMode = connection.mode;
     record.device.statusSource = connection.mode;
     if (disconnectTasks.has(record.serialNumber)) {
+      record.device = retireMqttJob(record.device);
       deferConnection(record.serialNumber);
       return false;
     }
     if (fingerprints.get(record.serialNumber) === connection.fingerprint) return false;
     fingerprints.set(record.serialNumber, connection.fingerprint);
+    record.device = retireMqttJob(record.device);
     record.device.connectionState = 'connecting'; record.device.errorMsg = '';
     let pending;
     try { pending = mqtt.connect(connection.payload); } catch { pending = Promise.reject(new Error('MQTT connect failed')); }
@@ -248,7 +249,7 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
       if (stopped || fingerprints.get(record.serialNumber) !== connection.fingerprint) return;
       const current = records.get(record.serialNumber); if (!current) return;
       fingerprints.delete(record.serialNumber);
-      current.device = { ...current.device, connectionState: 'error', errorMsg: 'MQTT connection failed' };
+      current.device = { ...retireMqttJob(current.device), connectionState: 'error', errorMsg: 'MQTT connection failed' };
       log('warn', 'device-runtime.mqtt-connect-failed', { serialNumber: record.serialNumber }); emitDevice(current);
     });
     return true;
@@ -283,24 +284,50 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
   function rebuildRecords() {
     const nextRecords = new Map();
     const nextOrder = [];
+    const replaced = [];
     for (const entry of accounts.values()) {
       for (const rawDevice of entry.inventory) {
         const cloudDevice = readCloudDevice(rawDevice);
         if (!cloudDevice.serialNumber) continue;
         const cached = cache.get(cloudDevice.serialNumber) || {};
         if (!cloudDevice.accessCode) cloudDevice.accessCode = text(cached.accessCode);
+        const previous = records.get(cloudDevice.serialNumber);
+        const sameOwner = previous?.sources.find((source) => source.entry === entry);
+        const freshJob = Boolean(cloudDevice.printStatus && sameOwner?.inventoryVersion !== entry.inventoryVersion);
+        cloudDevice.printStatus ||= sameOwner?.cloudDevice.printStatus || '';
         let record = nextRecords.get(cloudDevice.serialNumber);
         if (!record) {
-          const previous = records.get(cloudDevice.serialNumber);
-          record = { serialNumber: cloudDevice.serialNumber, device: mergeCloudDevice(previous?.device, cloudDevice, cached), sources: [] };
+          record = { serialNumber: cloudDevice.serialNumber, sources: [] };
           nextRecords.set(cloudDevice.serialNumber, record); nextOrder.push(cloudDevice.serialNumber);
         }
-        if (!record.sources.some((source) => source.entry === entry)) record.sources.push({ entry, cloudDevice });
+        if (!record.sources.some((source) => source.entry === entry)) {
+          record.sources.push({ entry, cloudDevice, inventoryVersion: entry.inventoryVersion, freshJob });
+        }
       }
+    }
+    for (const record of nextRecords.values()) {
+      const primary = record.sources[0].cloudDevice;
+      const previousRecord = records.get(record.serialNumber);
+      const sharedOwner = previousRecord?.sources.some(({ entry }) => record.sources.some(
+        (source) => source.entry.account.accountId === entry.account.accountId,
+      ));
+      const previous = sharedOwner ? previousRecord.device : undefined;
+      if (previousRecord && !sharedOwner) replaced.push(record.serialNumber);
+      const fresh = record.sources.find((source) => source.freshJob);
+      const retained = record.sources.find((source) => source.cloudDevice.printStatus && source.cloudDevice.printStatus === previous?.printStatus)
+        || record.sources.find((source) => source.cloudDevice.printStatus);
+      // Rebuilding labels or replaying an older inventory after a disconnect
+      // must not turn a cached cloud value into a new job observation.
+      const jobSource = fresh || (previous?.jobStatusSource !== null ? retained : null);
+      record.device = mergeCloudDevice(
+        previous,
+        { ...primary, printStatus: jobSource?.cloudDevice.printStatus || '' },
+        cache.get(record.serialNumber) || {},
+      );
     }
     const removed = order.filter((serial) => !nextRecords.has(serial));
     records.clear(); for (const [serial, record] of nextRecords) records.set(serial, record); order = nextOrder;
-    for (const serial of removed) void disconnect(serial);
+    for (const serial of [...removed, ...replaced]) void disconnect(serial);
     for (const record of records.values()) ensureConnection(record);
   }
 
@@ -404,6 +431,7 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
         return { current: true, state: entry.connectionState };
       }
       entry.inventory = clone(outcome.result.devices);
+      entry.inventoryVersion = operation.version;
       entry.account.username = text(outcome.result.username) || account.username;
       entry.connectionState = 'connected'; entry.errorCode = null; entry.syncedAt = now(); emitAccount('account.updated', entry);
       return { current: true, state: 'connected' };
@@ -510,6 +538,23 @@ export function createDeviceRuntime({ cloud, mqtt, mqttEvents = mqtt, discovery,
       const account = normalizeAccount(supplied[index], `account-${index + 1}`); if (!account.accessToken || accounts.has(account.accountId)) continue;
       accounts.set(account.accountId, { account, inventory: [], connectionState: 'idle', errorCode: null, syncedAt: null, operationVersion: 0, activeController: null });
     }
+    // A new login can start before the first inventory resolves. Only publish
+    // records whose account sources still belong to this session.
+    for (const [serial, record] of records) {
+      const stillOwned = record.sources.every(({ entry }) => {
+        const prior = entry.account;
+        const current = accounts.get(prior.accountId)?.account;
+        if (!current) return false;
+        if (prior.accountId !== 'legacy') return true;
+        return prior.username && current.username
+          ? prior.username === current.username : prior.accessToken === current.accessToken;
+      });
+      if (!stillOwned) {
+        records.delete(serial);
+        void disconnect(serial);
+      }
+    }
+    order = order.filter((serial) => records.has(serial));
     try { loadCache(); } catch { log('warn', 'device-runtime.cache-load-failed'); }
     if (stopped || signal?.aborted || generation !== expectedGeneration) return snapshot();
     await refresh({ signal, skipLan: true });

@@ -5,8 +5,79 @@ const {
   aggregateDeviceInventories,
   aggregateDeviceRecords,
   normalizeSerial,
+  projectPublicDeviceValue,
   toPublicAggregatedDevice,
 } = require('./device-aggregation.cjs');
+
+test('projects only known job sources so a NAS client can distinguish current and last-known prints', () => {
+  for (const source of ['mqtt', 'cloud', null]) {
+    assert.equal(projectPublicDeviceValue({ jobStatusSource: source }).jobStatusSource, source);
+  }
+  assert.equal(projectPublicDeviceValue({ jobStatusSource: 'unexpected' }).jobStatusSource, undefined);
+});
+
+test('projects only own known job sources in device and telemetry records', () => {
+  for (const value of ['mqtt', 'cloud', null, undefined, false, 0, 'private-source', { token: 'private' }]) {
+    const known = value === 'mqtt' || value === 'cloud' || value === null;
+    const job = { jobStatus: 'printing', progress: 48, jobStatusSource: value };
+    const projected = projectPublicDeviceValue({ dev_id: 'SERIAL', ...job, telemetry: job });
+    for (const record of [projected, projected.telemetry]) {
+      assert.equal(Object.hasOwn(record, 'jobStatusSource'), known);
+      if (known) assert.equal(record.jobStatusSource, value);
+    }
+  }
+
+  const inherited = Object.assign(Object.create({ jobStatusSource: 'mqtt' }), { jobStatus: 'printing' });
+  const projected = projectPublicDeviceValue(Object.assign(Object.create(inherited), {
+    dev_id: 'SERIAL',
+    telemetry: inherited,
+  }));
+  assert.equal(Object.hasOwn(projected, 'jobStatusSource'), false);
+  assert.deepEqual(projected.telemetry, { jobStatus: 'printing' });
+});
+
+test('only projects observation receipt times as bounded numeric timestamps or null', () => {
+  const timestamp = 1700000000000;
+  for (const value of [timestamp, null, undefined, '1700000000000', true, {}, Infinity, -1, 0, 1.5, 8.65e15]) {
+    const measurements = { progressObservedAt: value, remainingObservedAt: value };
+    const result = projectPublicDeviceValue({ dev_id: 'SERIAL', ...measurements, telemetry: measurements });
+    const valid = value === timestamp || value === null;
+    for (const record of [result, result.telemetry]) {
+      for (const key of Object.keys(measurements)) {
+        assert.equal(Object.hasOwn(record, key), valid);
+        if (valid) assert.equal(record[key], value);
+      }
+    }
+  }
+});
+
+test('only projects bounded numeric job timestamps or explicit revocation', () => {
+  const timestamp = 1700000000000;
+  for (const value of [timestamp, null, undefined, String(timestamp), true, {}, NaN, Infinity, -1, 0, 1.5, 8.65e15]) {
+    const telemetry = { jobStatusObservedAt: value, gcode_state: 'RUNNING', mqttTaskId: 'private-task', sequence_id: 'private-sequence' };
+    const result = projectPublicDeviceValue({ dev_id: 'SERIAL', ...telemetry, telemetry });
+    for (const record of [result, result.telemetry]) {
+      const valid = value === timestamp || value === null;
+      assert.equal(Object.hasOwn(record, 'jobStatusObservedAt'), valid);
+      if (valid) assert.equal(record.jobStatusObservedAt, value);
+      for (const field of ['gcode_state', 'mqttTaskId', 'sequence_id']) assert.equal(Object.hasOwn(record, field), false);
+    }
+  }
+});
+
+test('projects job generation as a positive safe integer only and omits private task IDs', () => {
+  for (const value of [1, Number.MAX_SAFE_INTEGER, 0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', true, null, undefined, {}]) {
+    const payload = { jobGeneration: value, mqttTaskId: 'fixture-task', mqttSubtaskId: 'fixture-subtask' };
+    const result = projectPublicDeviceValue({ ...payload, telemetry: payload });
+    for (const record of [result, result.telemetry]) {
+      const valid = Number.isSafeInteger(value) && value > 0;
+      assert.equal(Object.hasOwn(record, 'jobGeneration'), valid);
+      if (valid) assert.equal(record.jobGeneration, value);
+      assert.equal(Object.hasOwn(record, 'mqttTaskId'), false);
+      assert.equal(Object.hasOwn(record, 'mqttSubtaskId'), false);
+    }
+  }
+});
 
 function privateAccount(accountId, label, overrides = {}) {
   return {

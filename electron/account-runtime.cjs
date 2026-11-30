@@ -1,4 +1,5 @@
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
+const { isIP } = require('node:net');
 const {
   aggregateDeviceRecords,
   normalizeSerial,
@@ -6,6 +7,7 @@ const {
 } = require('../core/device-aggregation.cjs');
 
 const DEFAULT_REFRESH_CONCURRENCY = 3;
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 function clone(value) {
   return structuredClone(value);
@@ -13,6 +15,18 @@ function clone(value) {
 
 function text(value) {
   return String(value ?? '').trim();
+}
+
+function printerAddress(value) {
+  const host = text(value).toLowerCase();
+  if (isIP(host)) return host.includes('%') ? '' : host;
+  if (/^(?:\d+\.){3}\d+$/.test(host)) return '';
+  return host.length <= 253 && host.includes('.') && host.split('.').every((part) => HOST_LABEL.test(part)) ? host : '';
+}
+
+function addressSerial(value) {
+  const serialNumber = text(value).toUpperCase();
+  return /^[A-Z0-9_-]+$/.test(serialNumber) ? serialNumber : '';
 }
 
 function isInvalidAccountError(error) {
@@ -55,15 +69,18 @@ function createAccountRuntime({
   const inventories = new Map();
   const accountStates = new Map();
   const localPrinters = new Map();
+  const discoveryClaims = new Map();
+  let currentDiscoveryClaims = new Map();
   const credentialStore = deviceCredentialStore || {
     entries: () => [],
     get: () => null,
     update: () => null,
   };
   for (const [serialNumber, credentials] of credentialStore.entries?.() || []) {
-    const normalizedSerial = normalizeSerial(serialNumber);
-    const ip = text(credentials?.ip);
-    if (normalizedSerial && ip) localPrinters.set(normalizedSerial, { ip });
+    const normalizedSerial = addressSerial(serialNumber);
+    const ip = printerAddress(credentials?.ip);
+    const retiredIps = new Set((credentials?.retiredIps || []).map(printerAddress).filter(Boolean));
+    if (normalizedSerial && (ip || retiredIps.size)) localPrinters.set(normalizedSerial, { ip, retiredIps, saved: true });
   }
   let records = new Map();
   let mutationQueue = Promise.resolve();
@@ -86,7 +103,7 @@ function createAccountRuntime({
     }
   }
 
-  function rebuildRecords() {
+  function aggregateRecords() {
     const currentAccounts = new Map(
       accountStore.getPrivateAccounts().map((account) => [account.accountId, account]),
     );
@@ -97,14 +114,21 @@ function createAccountRuntime({
       aggregateInputs.push({ account, devices: inventory.devices });
     }
 
+    return aggregateDeviceRecords(aggregateInputs);
+  }
+
+  function rebuildRecords(aggregated = aggregateRecords()) {
     const nextRecords = new Map();
-    for (const record of aggregateDeviceRecords(aggregateInputs)) {
+    for (const record of aggregated) {
       const local = localPrinters.get(record.serialNumber);
-      if (local?.ip) {
-        record.device.ip = local.ip;
-        record.device.hasLocalAddress = true;
-      } else {
-        record.device.hasLocalAddress = false;
+      delete record.device.ip;
+      if (local?.ip && !claimedByDifferentDevice(record.serialNumber, local.ip)) record.device.ip = local.ip;
+      record.device.hasLocalAddress = Boolean(record.device.ip);
+      const previous = records.get(record.serialNumber);
+      const code = cameraAccessCode(record);
+      if (record.device.ip && code) {
+        const sameEndpoint = previous?.device.ip === record.device.ip && cameraAccessCode(previous) === code;
+        record.cameraEndpointRevision = sameEndpoint ? previous.cameraEndpointRevision : randomBytes(32).toString('hex');
       }
       nextRecords.set(record.serialNumber, record);
     }
@@ -122,7 +146,10 @@ function createAccountRuntime({
     return clone({
       accounts: accountStore.listAccounts(),
       accountStates: publicAccountStates(),
-      devices: [...records.values()].map(toPublicAggregatedDevice),
+      devices: [...records.values()].map((record) => ({
+        ...toPublicAggregatedDevice(record),
+        ...(record.cameraEndpointRevision ? { cameraEndpointRevision: record.cameraEndpointRevision } : {}),
+      })),
     });
   }
 
@@ -156,21 +183,77 @@ function createAccountRuntime({
     }
   }
 
-  async function refreshLanPrinters() {
+  function claimedByDifferentDevice(serialNumber, ip, observations = currentDiscoveryClaims) {
+    const claims = observations.get(ip);
+    return Boolean(claims && (claims.size > 1 || !claims.has(serialNumber)));
+  }
+
+  function rememberAddress(serialNumber, ip, discovered = false) {
+    const current = localPrinters.get(serialNumber);
+    if (current?.ip === ip && current.saved) return true;
+    const retiredIps = new Set(current?.retiredIps);
+    if (discovered && current?.ip && current.ip !== ip) retiredIps.add(current.ip);
+    retiredIps.delete(ip);
+    const address = { ip, retiredIps, saved: false };
+    localPrinters.set(serialNumber, address);
     try {
-      const printers = await scan();
-      if (!Array.isArray(printers)) return;
-      for (const printer of printers) {
-        const serialNumber = normalizeSerial(printer?.serial ?? printer?.serialNumber);
-        const ip = text(printer?.ip);
-        if (serialNumber && ip) {
-          localPrinters.set(serialNumber, { ip });
-          try { credentialStore.update?.(serialNumber, { ip }); } catch { /* cache is best effort */ }
+      credentialStore.update?.(serialNumber, { ip, retiredIps: [...retiredIps] });
+      address.saved = true;
+    } catch { /* Keep the current in-memory address and retry at the next discovery. */ }
+    return address.saved;
+  }
+
+  async function refreshLanPrinters(aggregated) {
+    let printers;
+    try { printers = await scan(); } catch { return; }
+    if (!Array.isArray(printers)) return;
+    const candidates = new Map();
+    const claims = new Map();
+    for (const printer of printers) {
+      const serialNumber = addressSerial(printer?.serial ?? printer?.serialNumber);
+      const ip = printerAddress(printer?.ip);
+      if (!serialNumber || !isIP(ip)) continue;
+      if (!candidates.has(serialNumber)) candidates.set(serialNumber, new Set());
+      if (!claims.has(ip)) claims.set(ip, new Set());
+      candidates.get(serialNumber).add(ip);
+      claims.get(ip).add(serialNumber);
+    }
+    currentDiscoveryClaims = claims;
+    for (const [ip, serials] of claims) discoveryClaims.set(ip, serials);
+
+    for (const { serialNumber } of aggregated) {
+      const addresses = candidates.get(serialNumber);
+      const current = localPrinters.get(serialNumber);
+      if (addresses?.size === 1) {
+        const [address] = addresses;
+        if (!claimedByDifferentDevice(serialNumber, address)) {
+          rememberAddress(serialNumber, address, true);
+          continue;
         }
       }
-    } catch {
-      // A LAN scan failure must not discard cloud inventory or saved accounts.
+      const previousClaims = current?.ip && claims.get(current.ip);
+      if (previousClaims?.size === 1 && !previousClaims.has(serialNumber)) rememberAddress(serialNumber, '', true);
+      else if (current && !current.saved) rememberAddress(serialNumber, current.ip);
     }
+  }
+
+  function updateDeviceAddress({ serialNumber: requestSerial, ip: requestedIp } = {}) {
+    return enqueueMutation(() => {
+      const serialNumber = addressSerial(requestSerial);
+      if (!records.has(serialNumber)) return { success: false, error: '未找到已绑定的打印机' };
+      const ip = printerAddress(requestedIp);
+      if (!ip) return { success: false, error: '请输入有效的打印机地址' };
+      if (claimedByDifferentDevice(serialNumber, ip)) {
+        return { success: false, error: '此地址已失效或属于其他设备，请确认打印机当前地址' };
+      }
+      const saved = rememberAddress(serialNumber, ip);
+      rebuildRecords();
+      return {
+        success: true,
+        snapshot: snapshot(),
+        ...(!saved ? { message: '地址已生效，暂未保存到本机' } : {}),
+      };
+    });
   }
 
   async function performRefreshAccounts({ accountId } = {}) {
@@ -184,8 +267,9 @@ function createAccountRuntime({
     }
     synchronizeAccountStates();
     await runBounded(accounts, refreshConcurrency, refreshAccount);
-    await refreshLanPrinters();
-    rebuildRecords();
+    const aggregated = aggregateRecords();
+    await refreshLanPrinters(aggregated);
+    rebuildRecords(aggregated);
     return snapshot();
   }
 
@@ -358,6 +442,11 @@ function createAccountRuntime({
     return records.get(normalizeSerial(serialNumber));
   }
 
+  function getStudioCameraOwnerIds(serialNumber) {
+    const record = getRecord(serialNumber);
+    return record?.accountIds.filter((accountId) => accountStates.get(accountId)?.status !== 'invalid') ?? [];
+  }
+
   function selectSource(record) {
     if (!record) return null;
     const localSource = record.sources.find(({ device }) => text(device?.accessCode));
@@ -399,22 +488,27 @@ function createAccountRuntime({
     };
   }
 
-  function resolveCameraPayload({ serialNumber, ip: requestedIp } = {}) {
-    const record = getRecord(serialNumber);
+  function cameraAccessCode(record) {
+    const source = record?.sources.find(({ device }) => text(device?.accessCode));
+    return text(source?.device.accessCode);
+  }
+
+  function resolveCameraPayload({ serialNumber, legacyIp } = {}) {
+    const record = records.get(addressSerial(serialNumber));
     if (!record) return null;
-    const localSource = record.sources.find(({ device }) => text(device?.accessCode));
-    const ip = text(requestedIp) || text(record.device.ip);
-    if (!localSource || !ip) return null;
-    if (text(requestedIp) && text(requestedIp) !== text(record.device.ip)) {
-      localPrinters.set(record.serialNumber, { ip });
-      try { credentialStore.update?.(record.serialNumber, { ip }); } catch { /* cache is best effort */ }
-    }
+    const local = localPrinters.get(record.serialNumber);
+    const legacyAddress = printerAddress(legacyIp);
+    const fallback = !local?.ip && !local?.retiredIps.has(legacyAddress)
+      && !claimedByDifferentDevice(record.serialNumber, legacyAddress, discoveryClaims) ? legacyAddress : '';
+    const ip = record.device.ip || fallback;
+    const accessCode = cameraAccessCode(record);
+    if (!accessCode || !ip) return null;
     const payload = {
       serialNumber: record.serialNumber,
       dev_id: record.serialNumber,
       name: text(record.device.name) || record.serialNumber,
       ip,
-      accessCode: text(localSource.device.accessCode),
+      accessCode,
     };
     for (const field of ['model', 'modelCode', 'cameraMode']) {
       const value = text(record.device[field]);
@@ -442,11 +536,14 @@ function createAccountRuntime({
 
   return {
     getConnectionFingerprints,
+    getStudioCameraOwnerIds,
     listAccounts,
     loginCode,
     loginPassword,
     reauthenticate,
     refreshAccounts,
+    updateDeviceAddress,
+    hasManagedDevice: (serialNumber) => Boolean(getRecord(serialNumber)),
     removeAccount,
     requestVerifyCode,
     resolveCameraPayload,

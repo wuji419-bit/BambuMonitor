@@ -71,6 +71,32 @@ test('uses NAS snapshot on the wall and MJPEG in zoom', () => {
 
   assert.equal(wallState.imageUrl, '/frame');
   assert.equal(wallState.isSnapshotStream, true);
+  assert.equal(wallState.canZoom, true);
   assert.equal(zoomState.imageUrl, '/stream');
   assert.equal(zoomState.isSnapshotStream, false);
+  assert.equal(zoomState.isMjpegStream, true);
+});
+
+test('an initial NAS frame failure keeps the wall poller but cannot open zoom', () => {
+  const stream = { success: true, mode: 'nas-gateway', snapshotUrl: '/frame', url: '/stream' };
+  const state = buildCameraZoomState({ key: 'NAS', stream, imageState: { status: 'error' }, purpose: 'wall' });
+  assert.equal(state.canRender, true);
+  assert.equal(state.canZoom, false);
+  assert.equal(state.imageUrl, '/frame');
+  const mounted = buildCameraZoomState({ key: 'NAS', stream, imageState: { status: 'error' }, purpose: 'zoom' });
+  assert.equal(mounted.canZoom, true);
+  assert.equal(mounted.isMjpegStream, true);
+});
+
+test('selects the managed desktop stream at full cadence whenever a zoom stream exists', () => {
+  for (const mode of ['rtsps-mjpeg', 'chamber-image-mjpeg']) {
+    const stream = { success: true, mode, url: '/managed', snapshotUrl: '/snapshot', sourceGeneration: 'next' };
+    const state = buildCameraZoomState({ key: 'DESKTOP', stream });
+    assert.equal(state.imageUrl, '/managed');
+    assert.equal(state.isMjpegStream, true);
+    assert.equal(state.sourceMode, mode);
+    assert.equal(state.sourceGeneration, 'next');
+  }
+  const opaque = buildCameraZoomState({ key: 'CUSTOM', stream: { success: true, mode: 'custom', url: '/image' } });
+  assert.equal(opaque.isMjpegStream, false);
 });

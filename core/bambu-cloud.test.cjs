@@ -18,6 +18,43 @@ function jsonResponse(status, data) {
   };
 }
 
+test('cloud login bounds a stalled transport and releases later operations', async () => {
+  let firstSignal;
+  let calls = 0;
+  const client = createBambuCloudClient({
+    requestTimeoutMs: 10,
+    fetchImpl: async (_url, options) => {
+      calls += 1;
+      if (calls === 1) {
+        firstSignal = options.signal;
+        return new Promise(() => {});
+      }
+      return jsonResponse(200, { accessToken: 'test-token' });
+    },
+  });
+  const result = await Promise.race([
+    client.loginPassword({ account: 'test', password: 'not-a-real-password' }),
+    new Promise((resolve) => setTimeout(() => resolve({ unbounded: true }), 100)),
+  ]);
+  assert.equal(result.success, false, 'a stalled request must finish with a timeout result');
+  assert.match(result.error, /超时/);
+  assert.equal(firstSignal.aborted, true);
+  assert.equal((await client.loginPassword({ account: 'test', password: 'test' })).success, true);
+});
+
+test('cloud request deadline includes a stalled response body', async () => {
+  const client = createBambuCloudClient({
+    requestTimeoutMs: 10,
+    fetchImpl: async () => ({ status: 200, ok: true, json: () => new Promise(() => {}) }),
+  });
+  const result = await Promise.race([
+    client.loginCode({ account: 'test@example.invalid', code: '000000' }),
+    new Promise((resolve) => setTimeout(() => resolve({ unbounded: true }), 100)),
+  ]);
+  assert.equal(result.success, false, 'a stalled body must not occupy the account queue indefinitely');
+  assert.match(result.error, /超时/);
+});
+
 function malformedJsonResponse(status, message = 'Unexpected token < in JSON') {
   return {
     status,
@@ -470,8 +507,10 @@ test('device inventory threads an AbortSignal through bind and preference fetche
   assert.equal(calls.length, 2);
   assert.equal(calls[0].url, BAMBU_API.BIND);
   assert.equal(calls[1].url, BAMBU_API.PREFERENCE);
-  assert.equal(calls[0].options.signal, controller.signal);
-  assert.equal(calls[1].options.signal, controller.signal);
+  assert.ok(calls[0].options.signal instanceof AbortSignal);
+  assert.ok(calls[1].options.signal instanceof AbortSignal);
+  assert.equal(calls[0].options.signal.aborted, false);
+  assert.equal(calls[1].options.signal.aborted, false);
 });
 
 test('401 and 403 device or preference responses throw token-invalid BambuCloudError instances', async () => {

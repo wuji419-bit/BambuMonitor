@@ -19,7 +19,7 @@ test('keeps job status independent from reconnecting transport state', () => {
   assert.equal(getPrinterConnectionState(printer), 'reconnecting');
 });
 
-test('does not count reconnecting printers as online or lose active print count', () => {
+test('does not count reconnecting printers as online or count archived jobs as active', () => {
   const summary = getPrinterSummary([
     { dev_id: 'A', status: 'printing', connectionState: 'online' },
     { dev_id: 'B', status: 'printing', connectionState: 'reconnecting' },
@@ -30,7 +30,7 @@ test('does not count reconnecting printers as online or lose active print count'
   assert.deepEqual(summary, {
     total: 4,
     online: 2,
-    printing: 2,
+    printing: 1,
     reconnecting: 1,
     attention: 2,
   });
@@ -41,6 +41,12 @@ test('infers connection state for legacy printer snapshots', () => {
   assert.equal(getPrinterConnectionState({ status: 'connecting' }), 'connecting');
   assert.equal(getPrinterConnectionState({ status: 'disconnected' }), 'offline');
   assert.equal(getPrinterConnectionState({ status: 'cloud_offline' }), 'offline');
+});
+
+test('an explicit transport error does not imply a failed print', () => {
+  assert.equal(getPrinterJobStatus({ connectionState: 'error', status: 'error', jobStatus: '' }), '');
+  assert.equal(getPrinterJobStatus({ connectionState: 'error', status: 'error', lastJobStatus: 'printing' }), 'printing');
+  assert.equal(getPrinterJobStatus({ connectionState: 'error', jobStatus: 'error' }), 'error');
 });
 
 test('sorts attention and active work before idle and completed printers', () => {

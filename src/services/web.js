@@ -1,3 +1,5 @@
+import { withRequestTimeout } from '../../core/request-timeout.js';
+
 const MAX_EVENT_BYTES = 256 * 1024;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 
@@ -102,6 +104,7 @@ export function createWebRuntime({
   WebSocketImpl = globalThis.WebSocket,
   setTimeoutImpl = globalThis.setTimeout?.bind(globalThis),
   clearTimeoutImpl = globalThis.clearTimeout?.bind(globalThis),
+  requestTimeoutMs = 45_000,
   location = globalThis.location,
 } = {}) {
   const listeners = {
@@ -182,29 +185,32 @@ export function createWebRuntime({
       if (requestCsrfToken) headers['X-CSRF-Token'] = requestCsrfToken;
     }
 
-    let response;
     try {
-      response = await fetchImpl(path, {
-        method,
-        credentials: 'same-origin',
-        headers,
-        ...(mutation ? { body: JSON.stringify(body ?? {}) } : {}),
-      });
-    } catch {
+      return await withRequestTimeout(async (signal) => {
+        const response = await fetchImpl(path, {
+          method,
+          credentials: 'same-origin',
+          headers,
+          signal,
+          ...(mutation ? { body: JSON.stringify(body ?? {}) } : {}),
+        });
+        if (signal.aborted) throw signal.reason;
+        if (response.status === 401) invalidateSession(requestSessionGeneration);
+        let payload;
+        try {
+          payload = await response.json();
+        } catch {
+          return response.ok ? protocolError(response.status) : safeHttpError(response.status);
+        }
+        if (!response.ok || payload?.ok !== true) return safeApiError(payload, response.status);
+        return { success: true, data: payload.data, status: response.status };
+      }, { timeoutMs: requestTimeoutMs });
+    } catch (error) {
+      if (error?.code === 'REQUEST_TIMEOUT') {
+        return { success: false, error: '网络请求超时，请重试', code: 'REQUEST_TIMEOUT', status: 0 };
+      }
       return { success: false, error: '网络请求失败', code: 'NETWORK_ERROR', status: 0 };
     }
-
-    if (response.status === 401) invalidateSession(requestSessionGeneration);
-
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      return response.ok ? protocolError(response.status) : safeHttpError(response.status);
-    }
-
-    if (!response.ok || payload?.ok !== true) return safeApiError(payload, response.status);
-    return { success: true, data: payload.data, status: response.status };
   }
 
   function scheduleReconnect(generation) {

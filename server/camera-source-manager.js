@@ -1,4 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 
 import cameraStream from '../electron/camera-stream.cjs';
 import { isValidPrinterAddress } from '../src/utils/printerAddress.js';
@@ -8,6 +9,7 @@ const {
   buildBambuRtspUrl,
   createJpegStreamParser,
   isChamberImageCamera,
+  isCameraFrameFresh,
 } = cameraStream;
 
 const DEFAULT_IDLE_STOP_MS = 30_000;
@@ -137,6 +139,8 @@ export function createCameraSourceManager(options = {}) {
     logger,
     maxBufferBytes = DEFAULT_MAX_BUFFER_BYTES,
     maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
+    maxFrameAgeMs = 10_000,
+    now = Date.now,
     random = Math.random,
     shutdownKillAfterMs = DEFAULT_SHUTDOWN_KILL_MS,
     spawnImpl = nodeSpawn,
@@ -179,15 +183,28 @@ export function createCameraSourceManager(options = {}) {
     clearTimer(entry, 'idleTimer');
   }
 
-  function deliver(entry, frame) {
+  function deliver(entry, source, { frame, frameId }) {
     for (const listener of [...entry.listeners]) {
+      if (entry.source !== source) break;
       try {
-        const result = listener(Buffer.from(frame));
+        const result = listener(Buffer.from(frame), frameId);
         Promise.resolve(result).catch(() => log('warn', 'listener-failed', entry));
       } catch {
         log('warn', 'listener-failed', entry);
       }
     }
+  }
+
+  function armFrameDeadline(entry, source) {
+    if (!source) return;
+    clearTimer(entry, 'frameTimer');
+    entry.frameTimer = timers.setTimeout(() => {
+      entry.frameTimer = null;
+      if (stopped || entry.source !== source) return;
+      log('warn', 'frame-timeout', entry);
+      sourceFailed(entry, source);
+    }, maxFrameAgeMs);
+    entry.frameTimer?.unref?.();
   }
 
   function acceptFrame(entry, source, rawFrame) {
@@ -196,15 +213,18 @@ export function createCameraSourceManager(options = {}) {
     if (frame.length < 4 || frame.length > maxFrameBytes
       || frame[0] !== 0xff || frame[1] !== 0xd8
       || frame[frame.length - 2] !== 0xff || frame[frame.length - 1] !== 0xd9) return;
-    entry.latestFrame = Buffer.from(frame);
+    entry.latestFrame = { frame: Buffer.from(frame), frameId: randomUUID() };
+    entry.lastFrameAt = now();
+    armFrameDeadline(entry, source);
     entry.retryAttempt = 0;
     clearRetry(entry);
     entry.status = 'streaming';
-    deliver(entry, entry.latestFrame);
+    deliver(entry, source, entry.latestFrame);
   }
 
   function detachSource(entry, source) {
     if (!source) return;
+    clearTimer(entry, 'frameTimer');
     if (source.type === 'chamber') {
       const { stream, handlers } = source;
       remove(stream, 'frame', handlers.frame);
@@ -417,11 +437,7 @@ export function createCameraSourceManager(options = {}) {
     entry.requestTimer = timers.setTimeout(() => {
       entry.requestTimer = null;
       if (entry.source !== source) return;
-      try {
-        source.controller.abort();
-      } catch {
-        log('warn', 'source-stop-failed', entry);
-      }
+      sourceFailed(entry, source);
     }, httpTimeoutMs);
     entry.requestTimer?.unref?.();
   }
@@ -550,6 +566,7 @@ export function createCameraSourceManager(options = {}) {
     if (entry.mode === 'chamber-image') startChamber(entry);
     else if (entry.mode === 'rtsps') startFfmpeg(entry);
     else startHttp(entry);
+    armFrameDeadline(entry, entry.source);
   }
 
   function stopForIdle(entry) {
@@ -581,15 +598,19 @@ export function createCameraSourceManager(options = {}) {
         mode: config.mode,
         config,
         fingerprint: config.fingerprint,
+        sourceId: randomUUID(),
         status: config.valid ? 'idle' : 'misconfigured',
         refs: 0,
         listeners: new Set(),
+        sourceChangeListeners: new Set(),
         source: null,
         latestFrame: null,
+        lastFrameAt: null,
         retryAttempt: 0,
         retryTimer: null,
         idleTimer: null,
         requestTimer: null,
+        frameTimer: null,
         upstreamStarts: 0,
       });
       return true;
@@ -601,9 +622,20 @@ export function createCameraSourceManager(options = {}) {
     existing.mode = config.mode;
     existing.config = config;
     existing.fingerprint = config.fingerprint;
+    const sourceId = randomUUID();
+    existing.sourceId = sourceId;
     existing.status = config.valid ? 'idle' : 'misconfigured';
     existing.latestFrame = null;
+    existing.lastFrameAt = null;
     existing.retryAttempt = 0;
+    for (const listener of [...existing.sourceChangeListeners]) {
+      if (existing.sourceId !== sourceId) break;
+      try {
+        Promise.resolve(listener(sourceId)).catch(() => log('warn', 'source-change-listener-failed', existing));
+      } catch {
+        log('warn', 'source-change-listener-failed', existing);
+      }
+    }
     if (existing.refs > 0) start(existing);
     return true;
   }
@@ -624,27 +656,48 @@ export function createCameraSourceManager(options = {}) {
     };
   }
 
-  function getLatestFrame(serialNumber) {
-    const frame = entries.get(normalizeSerial(serialNumber))?.latestFrame;
-    return frame ? Buffer.from(frame) : null;
+  function getLatestFrameRecord(serialNumber) {
+    const entry = entries.get(normalizeSerial(serialNumber));
+    if (!entry?.latestFrame || !isCameraFrameFresh(entry.lastFrameAt, now(), maxFrameAgeMs)) return null;
+    const { frame, frameId } = entry.latestFrame;
+    return { frame: Buffer.from(frame), frameId };
   }
 
-  function subscribe(serialNumber, listener) {
+  function getLatestFrame(serialNumber) {
+    return getLatestFrameRecord(serialNumber)?.frame ?? null;
+  }
+
+  function getSourceId(serialNumber) {
+    return entries.get(normalizeSerial(serialNumber))?.sourceId ?? null;
+  }
+
+  function subscribe(serialNumber, listener, options) {
     if (typeof listener !== 'function') throw new TypeError('Camera listener must be a function');
     if (stopped) return () => {};
     const entry = entries.get(normalizeSerial(serialNumber));
     if (!entry) return () => {};
     // A subscription is also a lease, so API streaming cannot idle-stop underneath its listener.
-    const subscription = (frame) => listener(frame);
-    entry.listeners.add(subscription);
-    const release = acquire(serialNumber);
+    const subscription = (frame, frameId) => listener(frame, frameId);
+    let release;
     let subscribed = true;
-    return () => {
+    const unsubscribe = () => {
       if (!subscribed) return;
       subscribed = false;
       entry.listeners.delete(subscription);
-      release();
+      if (sourceChanged) entry.sourceChangeListeners.delete(sourceChanged);
+      release?.();
     };
+    const onSourceChange = options?.onSourceChange;
+    const sourceChanged = typeof onSourceChange === 'function' ? (sourceId) => {
+      if (!subscribed) return;
+      unsubscribe();
+      return onSourceChange(sourceId);
+    } : null;
+    entry.listeners.add(subscription);
+    if (sourceChanged) entry.sourceChangeListeners.add(sourceChanged);
+    release = acquire(serialNumber);
+    if (!subscribed) release();
+    return unsubscribe;
   }
 
   function inspect() {
@@ -670,7 +723,9 @@ export function createCameraSourceManager(options = {}) {
       clearIdle(entry);
       clearRetry(entry);
       clearTimer(entry, 'requestTimer');
+      clearTimer(entry, 'frameTimer');
       entry.listeners.clear();
+      entry.sourceChangeListeners.clear();
       entry.refs = 0;
       entry.latestFrame = null;
       const source = entry.source;
@@ -704,6 +759,8 @@ export function createCameraSourceManager(options = {}) {
     configure,
     acquire,
     getLatestFrame,
+    getLatestFrameRecord,
+    getSourceId,
     subscribe,
     retryDelay,
     inspect,

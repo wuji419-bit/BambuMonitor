@@ -1,8 +1,9 @@
-﻿const { app, BrowserWindow, ipcMain, screen, globalShortcut, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, globalShortcut, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const { safeStorage } = require('electron');
 const crypto = require('crypto');
 const http = require('http');
+const { fileURLToPath } = require('node:url');
 const { spawn } = require('child_process');
 const mqtt = require('mqtt');
 const { installSafeConsole } = require('./safe-console.cjs');
@@ -30,7 +31,12 @@ const {
   ChamberImageStream,
   buildBambuRtspUrl,
   isChamberImageCamera,
+  isCameraFrameFresh,
 } = require('./camera-stream.cjs');
+const {
+  STUDIO_HEADER, STUDIO_INITIAL_TIMEOUT_MS, createStudioCameraHub, findStudioDecoder, readStudioSdp,
+  hasStudioStartupPrinterFlag, parseStudioStartupPrinterName,
+} = require('./studio-camera-source.cjs');
 
 installSafeConsole();
 const bambuCloud = createBambuCloudClient({ logger: console });
@@ -72,16 +78,21 @@ function getAccountRuntime() {
       accountStore: getAccountStore(),
       deviceCredentialStore: desktopDeviceCredentialStore,
       cloud: bambuCloud,
-      scan: () => scanBambuPrinters({ logger: console }),
+      scan: () => scanBambuPrinters({ logger: console, preserveAddressCandidates: true }),
     });
   }
   return desktopAccountRuntime;
 }
 
 let mainWindow;
+let studioWindowPage = null;
+const isPackagedWindows = process.platform === 'win32' && app.isPackaged;
+const initialStudioPrinterName = isPackagedWindows ? parseStudioStartupPrinterName(process.argv.slice(1)) : '';
+let studioStartupPrinterName = initialStudioPrinterName;
 let tray = null;
 let isMouseLocked = false;
 let isAlwaysOnTop = true;
+let deferWindowActivation = false;
 let isAppQuitRequested = false;
 let windowOpacity = 1;
 let windowBoundsTimer = null;
@@ -90,8 +101,10 @@ let windowBoundsLifecycleCleanup = null;
 const OPACITY_PRESETS = [1, 0.95, 0.9, 0.85, 0.8];
 
 const cameraSources = new Map();
+const cameraStarts = new Map();
 const cameraProcesses = new Set();
 const chamberStreams = new Map();
+const studioCameraHub = createStudioCameraHub();
 let cameraServer = null;
 let cameraServerPort = 0;
 let cameraServerPromise = null;
@@ -112,7 +125,15 @@ const mqttConnectionManager = createMqttConnectionManager({
   logger: console,
   reconnectGraceMs: MQTT_RECONNECT_GRACE_MS,
 });
+// A background launch request only applies to a fresh instance. It must not raise an existing window.
+let isBackgroundStudioSecondLaunch = false;
+if (isPackagedWindows) {
+  app.on('second-instance', (_event, commandLine) => {
+    isBackgroundStudioSecondLaunch = Array.isArray(commandLine) && hasStudioStartupPrinterFlag(commandLine.slice(1));
+  });
+}
 const ownsSingleInstanceLock = enforceSingleInstance(app, () => {
+  if (isBackgroundStudioSecondLaunch) return;
   bringWindowToFront();
   updateTrayMenu();
 });
@@ -126,20 +147,31 @@ function sendRendererEvent(channel, payload) {
 async function reconcileAccountConnections({ disconnectSerials = [] } = {}) {
   const serialNumbers = [...new Set(disconnectSerials.map((value) => String(value || '').trim()))]
     .filter(Boolean);
+  reconcileManagedCameraSources();
   await Promise.allSettled(serialNumbers.map((serialNumber) => (
     mqttConnectionManager.disconnect(serialNumber)
   )));
-  for (const serialNumber of serialNumbers) {
-    cameraSources.delete(serialNumber);
-    stopChamberStream(serialNumber);
+}
+
+function isCurrentManagedCamera(source) {
+  if (source.mode === 'studio-mjpeg') return isCurrentStudioBinding(source);
+  const endpoint = getAccountRuntime().resolveCameraPayload({ serialNumber: source.id, legacyIp: source.legacyIp });
+  return endpoint?.ip === source.ip && endpoint?.accessCode === source.accessCode;
+}
+
+function reconcileManagedCameraSources() {
+  for (const source of cameraSources.values()) {
+    if (source.managed && !isCurrentManagedCamera(source)) stopCameraSource(source.id);
   }
-  if (serialNumbers.length > 0) stopCameraProcesses();
 }
 
 registerAccountIpc({
   ipcMain,
   getRuntime: getAccountRuntime,
-  emit: sendRendererEvent,
+  emit(channel, snapshot) {
+    reconcileManagedCameraSources();
+    sendRendererEvent(channel, snapshot);
+  },
   reconcileConnections: reconcileAccountConnections,
   logger: console,
 });
@@ -280,6 +312,7 @@ function stopCameraProcesses() {
 function stopChamberStream(id) {
   const entry = chamberStreams.get(id);
   if (!entry) return;
+  chamberStreams.delete(id);
   if (entry.graceTimer) {
     clearTimeout(entry.graceTimer);
     entry.graceTimer = null;
@@ -289,13 +322,29 @@ function stopChamberStream(id) {
   } catch {
     // Ignore cleanup races.
   }
-  chamberStreams.delete(id);
 }
 
-function stopChamberStreams() {
-  for (const id of Array.from(chamberStreams.keys())) {
-    stopChamberStream(id);
-  }
+function retireCameraSource(id) {
+  const source = cameraSources.get(id);
+  if (!source) return;
+  cameraSources.delete(id);
+  source.unwatch?.();
+  source.studioSession?.close();
+  stopChamberStream(id);
+  for (const response of source.responses) response.destroy();
+}
+
+function stopCameraSource(id, expected) {
+  const owns = (operation) => !expected || (operation
+    && operation.operationId === expected.operationId && operation.sender === expected.sender);
+  if (owns(cameraStarts.get(id))) cameraStarts.delete(id);
+  if (owns(cameraSources.get(id)?.operation)) retireCameraSource(id);
+}
+
+function stopAllCameraSources() {
+  cameraStarts.clear();
+  for (const id of cameraSources.keys()) retireCameraSource(id);
+  stopCameraProcesses();
 }
 
 function retainChamberStream(entry) {
@@ -308,7 +357,7 @@ function retainChamberStream(entry) {
 
 function releaseChamberStream(source, entry) {
   entry.clients -= 1;
-  if (entry.clients <= 0 && !entry.graceTimer) {
+  if (entry.clients <= 0 && !entry.graceTimer && chamberStreams.get(source.id) === entry) {
     entry.graceTimer = setTimeout(() => {
       entry.graceTimer = null;
       if (entry.clients <= 0 && chamberStreams.get(source.id) === entry) {
@@ -338,9 +387,12 @@ function getChamberStream(source) {
     stream.on('warn', (warning) => {
       console.warn(`[Camera ${source.id}] chamber-image warning: ${warning}`);
     });
-    stream.start();
-    entry = { key, stream, clients: 0, graceTimer: null };
+    entry = { key, stream, clients: 0, graceTimer: null, latestFrame: null };
+    stream.on('frame', (jpeg) => {
+      entry.latestFrame = { jpeg, frameId: crypto.randomUUID() };
+    });
     chamberStreams.set(source.id, entry);
+    stream.start();
   }
 
   return entry;
@@ -378,7 +430,7 @@ function handleChamberImageRequest(source, req, res) {
     if (!res.destroyed && !res.writableEnded && !res.writableNeedDrain) writeMjpegFrame(res, boundary, jpeg);
   };
 
-  if (entry.stream.lastFrame) onFrame(entry.stream.lastFrame);
+  if (entry.stream.lastFrame && isCameraFrameFresh(entry.stream.lastFrameAt)) onFrame(entry.stream.lastFrame);
   entry.stream.on('frame', onFrame);
 
   let cleanedUp = false;
@@ -412,20 +464,23 @@ function handleChamberFrameRequest(source, _req, res) {
   };
   res.on('close', releaseOnce);
 
-  const sendFrame = (jpeg) => {
-    if (res.destroyed || res.writableEnded) return;
+  const sendFrame = (frame) => {
+    if (!frame || res.destroyed || res.writableEnded) return;
+    const { jpeg, frameId } = frame;
     res.writeHead(200, {
       'content-type': 'image/jpeg',
       'content-length': jpeg.length,
       'cache-control': 'no-store, no-cache, must-revalidate, private',
       pragma: 'no-cache',
       'access-control-allow-origin': '*',
+      'access-control-expose-headers': 'X-Bambu-Frame-Id',
+      'x-bambu-frame-id': frameId,
     });
     res.end(jpeg);
   };
 
-  if (entry.stream.lastFrame) {
-    sendFrame(entry.stream.lastFrame);
+  if (entry.latestFrame && isCameraFrameFresh(entry.stream.lastFrameAt)) {
+    sendFrame(entry.latestFrame);
     return;
   }
 
@@ -433,9 +488,9 @@ function handleChamberFrameRequest(source, _req, res) {
     clearTimeout(timeout);
     entry.stream.removeListener('frame', onFrame);
   };
-  const onFrame = (jpeg) => {
+  const onFrame = () => {
     cleanup();
-    sendFrame(jpeg);
+    sendFrame(entry.latestFrame);
   };
   const timeout = setTimeout(() => {
     cleanup();
@@ -475,7 +530,7 @@ function handleRtspCameraRequest(source, req, res) {
   cameraProcesses.add(child);
 
   const cleanup = () => {
-    if (cameraProcesses.has(child)) cameraProcesses.delete(child);
+    if (!cameraProcesses.delete(child)) return;
     try {
       child.kill('SIGTERM');
     } catch {
@@ -528,13 +583,170 @@ function handleRtspCameraRequest(source, req, res) {
   res.on('close', cleanup);
 }
 
+function getCameraRequestSource(requestUrl, encodedId) {
+  const source = cameraSources.get(decodeURIComponent(encodedId));
+  const revision = requestUrl.searchParams.get('v');
+  if (source?.mode === 'studio-mjpeg') return undefined;
+  return revision === null || revision === source?.revision ? source : undefined;
+}
+
+function trackCameraResponse(source, res) {
+  source.responses.add(res);
+  res.once('close', () => source.responses.delete(res));
+}
+
+function studioFrameOrigin({ sender, senderFrame } = {}) {
+  if (!mainWindow || mainWindow.isDestroyed() || sender !== mainWindow.webContents
+    || sender.isDestroyed() || senderFrame !== sender.mainFrame || !studioWindowPage) return null;
+  try {
+    const page = new URL(studioWindowPage);
+    const frame = new URL(senderFrame.url);
+    if (page.protocol !== frame.protocol || page.host !== frame.host || frame.username || frame.password) return null;
+    if (page.protocol === 'file:' && !page.host) {
+      const expected = path.join(__dirname, '../dist/index.html');
+      // Chromium and Node may encode the same Windows path differently (for example, "~").
+      if (path.resolve(fileURLToPath(page)) === expected && path.resolve(fileURLToPath(frame)) === expected) return 'null';
+    }
+    if (!app.isPackaged && ['http:', 'https:'].includes(page.protocol)
+      && page.pathname === frame.pathname
+      && ['localhost', '127.0.0.1', '[::1]'].includes(page.hostname)) return page.origin;
+  } catch { /* An unavailable or untrusted renderer cannot own the source. */ }
+  return null;
+}
+
+function studioDeviceAccounts(id) {
+  return getAccountRuntime().getStudioCameraOwnerIds(id);
+}
+
+function isCurrentStudioBinding(source) {
+  if (studioFrameOrigin(source.operation) !== source.origin) return false;
+  return studioDeviceAccounts(source.id).some((accountId) => source.accountIds.includes(accountId));
+}
+
+function watchStudioOwner(operation, lost) {
+  const { sender } = operation;
+  const onNavigate = (details, _url, isInPlace, isMainFrame) => {
+    if ((details?.isMainFrame ?? isMainFrame) && !(details?.isSameDocument ?? isInPlace)) lost();
+  };
+  sender.on('did-start-navigation', onNavigate);
+  sender.on('render-process-gone', lost);
+  sender.on('destroyed', lost);
+  return () => {
+    sender.removeListener('did-start-navigation', onNavigate);
+    sender.removeListener('render-process-gone', lost);
+    sender.removeListener('destroyed', lost);
+  };
+}
+
+async function startStudioCamera(event, payload) {
+  const fail = (code, error) => ({ success: false, code, error });
+  if (process.platform !== 'win32') return fail('STUDIO_UNSUPPORTED', 'Studio Go Live 接入目前仅支持 Windows。');
+  const operation = { sender: event?.sender, senderFrame: event?.senderFrame, operationId: payload.operationId, studio: true };
+  const origin = studioFrameOrigin(operation);
+  if (origin === null || typeof operation.operationId !== 'string' || !/^[\w-]{1,128}$/.test(operation.operationId)) {
+    return fail('STUDIO_NOT_AUTHORIZED', '请从 BambuMonitor 主窗口为目标打印机启用 Studio 来源。');
+  }
+  const id = typeof payload.serialNumber === 'string' ? payload.serialNumber.trim().toUpperCase() : '';
+  const accountIds = /^[A-Z0-9_-]{1,128}$/.test(id) ? studioDeviceAccounts(id) : [];
+  if (!accountIds.length) return fail('STUDIO_DEVICE_NOT_BOUND', '这台打印机未绑定到当前 BambuMonitor 帐号。');
+  if ([...cameraSources.values()].some((source) => source.mode === 'studio-mjpeg' && source.id !== id)
+    || [...cameraStarts].some(([key, pending]) => pending.studio && key !== id)) {
+    return fail('STUDIO_SOURCE_IN_USE', 'Studio 一次只输出一台打印机。请先停止原来的 Studio 来源。');
+  }
+
+  cameraStarts.set(id, operation);
+  const unwatch = watchStudioOwner(operation, () => stopCameraSource(id, operation));
+  let keepWatch = false;
+  try {
+    const input = await readStudioSdp(app.getPath('appData'));
+    const executable = await findStudioDecoder();
+    const port = await ensureCameraServer();
+    const binding = { id, origin, operation, accountIds };
+    if (cameraStarts.get(id) !== operation || !isCurrentStudioBinding(binding)) {
+      return fail('CAMERA_START_SUPERSEDED', 'Studio 摄像头连接已取消。');
+    }
+    retireCameraSource(id);
+    const revision = crypto.randomUUID();
+    const key = crypto.randomBytes(32).toString('hex');
+    const source = { ...binding, managed: true, mode: 'studio-mjpeg', revision, key, unwatch, responses: new Set() };
+    source.studioSession = studioCameraHub.createSession({
+      revision, input, executable,
+      authorized: () => cameraSources.get(id) === source && isCurrentStudioBinding(source),
+    });
+    cameraSources.set(id, source);
+    keepWatch = true;
+    return {
+      success: true, mode: 'studio-mjpeg', initialStatus: 'waiting',
+      initialTimeoutMs: STUDIO_INITIAL_TIMEOUT_MS,
+      url: 'http://127.0.0.1:' + port + '/studio-camera/' + encodeURIComponent(id) + '?v=' + revision,
+      requestHeaders: { [STUDIO_HEADER]: key },
+    };
+  } catch (error) {
+    if (['STUDIO_TOOL_MISSING', 'STUDIO_SDP_INVALID', 'STUDIO_DECODER_MISSING'].includes(error?.code)) {
+      return fail(error.code, error.message);
+    }
+    return fail('STUDIO_DECODER_FAILED', '无法准备 Studio 视频。请检查直播工具与 FFmpeg，然后重试。');
+  } finally {
+    if (!keepWatch) unwatch();
+    if (cameraStarts.get(id) === operation) cameraStarts.delete(id);
+  }
+}
+
+function handleStudioCameraRequest(req, res, requestUrl, parts) {
+  const unavailable = () => {
+    res.writeHead(404, { 'cache-control': 'no-store' });
+    res.end();
+  };
+  const [, id] = parts;
+  const source = parts.length === 2 && cameraSources.get(id);
+  const host = '127.0.0.1:' + cameraServerPort;
+  const origin = req.headers?.origin;
+  // Packaged Chromium's file page may omit Origin on GET. The revision and
+  // session key still authenticate every GET; an explicit foreign Origin is denied.
+  const originMatches = origin === source?.origin || (
+    req.method === 'GET' && origin === undefined && source?.origin === 'null'
+  );
+  if (req.socket?.remoteAddress !== '127.0.0.1' || req.headers?.host !== host
+    || source?.mode !== 'studio-mjpeg' || requestUrl.searchParams.size !== 1
+    || requestUrl.searchParams.get('v') !== source.revision || !originMatches) {
+    return unavailable();
+  }
+  if (!isCurrentStudioBinding(source)) {
+    retireCameraSource(id);
+    return unavailable();
+  }
+
+  const headers = {
+    'access-control-allow-origin': source.origin,
+    'access-control-expose-headers': 'X-Bambu-Source-Id, X-Bambu-Camera-Code',
+    vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+  };
+  if (req.method === 'OPTIONS') {
+    if (req.headers['access-control-request-method'] !== 'GET'
+      || req.headers['access-control-request-headers']?.trim().toLowerCase() !== STUDIO_HEADER.toLowerCase()) return unavailable();
+    res.writeHead(204, {
+      ...headers,
+      'cache-control': 'no-store',
+      'access-control-allow-methods': 'GET',
+      'access-control-allow-headers': STUDIO_HEADER,
+    });
+    res.end();
+    return;
+  }
+  const provided = req.headers[STUDIO_HEADER.toLowerCase()];
+  if (req.method !== 'GET' || typeof provided !== 'string' || !/^[a-f0-9]{64}$/.test(provided)
+    || !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(source.key))) return unavailable();
+  source.studioSession.subscribe(res, headers);
+}
+
 function handleCameraRequest(req, res) {
   const requestUrl = new URL(req.url, 'http://127.0.0.1');
   const parts = requestUrl.pathname.split('/').filter(Boolean);
+  if (parts[0] === 'studio-camera') return handleStudioCameraRequest(req, res, requestUrl, parts);
 
   if (req.method === 'GET' && requestUrl.pathname === '/camera-debug') {
     const now = Date.now();
-    const sources = Array.from(cameraSources.values()).map((source) => {
+    const sources = Array.from(cameraSources.values()).filter((source) => source.mode !== 'studio-mjpeg').map((source) => {
       const entry = chamberStreams.get(source.id);
       const stream = entry?.stream;
       return {
@@ -560,7 +772,7 @@ function handleCameraRequest(req, res) {
 
   if (req.method !== 'GET' || parts[0] !== 'camera' || !parts[1]) {
     if (req.method === 'GET' && parts[0] === 'camera-frame' && parts[1]) {
-      const frameSource = cameraSources.get(decodeURIComponent(parts[1]));
+      const frameSource = getCameraRequestSource(requestUrl, parts[1]);
       if (!frameSource) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('camera source not registered');
@@ -571,6 +783,7 @@ function handleCameraRequest(req, res) {
         res.end('snapshot frames are only available for chamber-image cameras');
         return;
       }
+      trackCameraResponse(frameSource, res);
       handleChamberFrameRequest(frameSource, req, res);
       return;
     }
@@ -580,13 +793,14 @@ function handleCameraRequest(req, res) {
     return;
   }
 
-  const source = cameraSources.get(decodeURIComponent(parts[1]));
+  const source = getCameraRequestSource(requestUrl, parts[1]);
   if (!source) {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('camera source not registered');
     return;
   }
 
+  trackCameraResponse(source, res);
   if (source.mode === 'chamber-image') {
     handleChamberImageRequest(source, req, res);
     return;
@@ -632,9 +846,7 @@ async function ensureCameraServer() {
 }
 
 function closeCameraServer() {
-  stopCameraProcesses();
-  stopChamberStreams();
-  cameraSources.clear();
+  stopAllCameraSources();
 
   if (cameraServer) {
     try {
@@ -667,7 +879,6 @@ function updateTrayMenu() {
         if (mainWindow.isVisible()) {
           mainWindow.hide();
         } else {
-          mainWindow.show();
           bringWindowToFront();
         }
       },
@@ -675,6 +886,7 @@ function updateTrayMenu() {
     {
       label: isAlwaysOnTop ? '取消置顶' : '窗口置顶',
       click: () => {
+        deferWindowActivation = false;
         setAlwaysOnTop(!isAlwaysOnTop);
       },
     },
@@ -726,7 +938,8 @@ function setWindowOpacity(opacity) {
 }
 
 function bringWindowToFront({ focus = true } = {}) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed() || (deferWindowActivation && !focus)) return;
+  deferWindowActivation = false;
 
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
@@ -762,13 +975,15 @@ function bringWindowToFront({ focus = true } = {}) {
 function setAlwaysOnTop(flag) {
   isAlwaysOnTop = !!flag;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    try {
-      mainWindow.setAlwaysOnTop(isAlwaysOnTop, process.platform === 'win32' ? 'screen-saver' : 'floating');
-    } catch {
-      mainWindow.setAlwaysOnTop(isAlwaysOnTop);
-    }
-    if (isAlwaysOnTop) {
-      bringWindowToFront();
+    if (!deferWindowActivation) {
+      try {
+        mainWindow.setAlwaysOnTop(isAlwaysOnTop, process.platform === 'win32' ? 'screen-saver' : 'floating');
+      } catch {
+        mainWindow.setAlwaysOnTop(isAlwaysOnTop);
+      }
+      if (isAlwaysOnTop) {
+        bringWindowToFront();
+      }
     }
     if (mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send('always-on-top-changed', isAlwaysOnTop);
@@ -788,8 +1003,9 @@ function setMouseLock(lockFlag) {
   updateTrayMenu();
 }
 
-function createWindow() {
+function createWindow(startupMode) {
   isAppQuitRequested = false;
+  deferWindowActivation = Boolean(startupMode);
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
   const isDev = !app.isPackaged;
 
@@ -800,7 +1016,8 @@ function createWindow() {
       x: Math.round(width / 2 - 200),
       y: Math.round(height / 2 - 290),
     }),
-    alwaysOnTop: isAlwaysOnTop,
+    show: !deferWindowActivation,
+    alwaysOnTop: isAlwaysOnTop && !deferWindowActivation,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -810,10 +1027,28 @@ function createWindow() {
     },
   });
 
+  const windowForBoundsEvents = mainWindow;
+  if (deferWindowActivation) {
+    // Renderer startup applies the saved pin and bounds before any user interaction.
+    mainWindow.once('focus', () => {
+      if (!deferWindowActivation) return;
+      deferWindowActivation = false;
+      setAlwaysOnTop(isAlwaysOnTop);
+    });
+  }
+  if (startupMode === '--show-inactive') {
+    mainWindow.once('ready-to-show', () => {
+      if (!deferWindowActivation || windowForBoundsEvents.isDestroyed()) return;
+      windowForBoundsEvents.showInactive();
+      updateTrayMenu();
+    });
+  }
+
   const startUrl = process.env.ELECTRON_START_URL || (!app.isPackaged
     ? 'http://localhost:5173'
     : `file://${path.join(__dirname, '../dist/index.html')}`);
 
+  studioWindowPage = startUrl;
   mainWindow.loadURL(startUrl);
   setWindowOpacity(windowOpacity);
   setAlwaysOnTop(isAlwaysOnTop);
@@ -843,7 +1078,6 @@ function createWindow() {
   });
 
   clearWindowBoundsLifecycle();
-  const windowForBoundsEvents = mainWindow;
   const boundsWebContents = windowForBoundsEvents.webContents;
   const closeHandshake = createWindowBoundsCloseHandshake({
     requestIdFactory: () => crypto.randomUUID(),
@@ -927,7 +1161,6 @@ function createWindow() {
       if (mainWindow.isVisible()) {
         mainWindow.hide();
       } else {
-        mainWindow.show();
         bringWindowToFront();
       }
       updateTrayMenu();
@@ -937,7 +1170,11 @@ function createWindow() {
 
 app.on('ready', () => {
   if (!ownsSingleInstanceLock) return;
-  createWindow();
+  const startupMode = isPackagedWindows
+    ? process.argv.find((arg) => arg === '--show-inactive' || arg === '--start-in-tray')
+      || (initialStudioPrinterName ? '--show-inactive' : undefined)
+    : undefined;
+  createWindow(startupMode);
 
   globalShortcut.register('CommandOrControl+Shift+L', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1036,10 +1273,24 @@ ipcMain.handle('startup-set', async (_event, { enabled }) => {
   }
 });
 
-ipcMain.handle('camera-start', async (_event, payload = {}) => {
+ipcMain.handle('camera-take-startup-printer', (event) => {
+  if (!studioStartupPrinterName || studioFrameOrigin(event) === null) return '';
+  const selected = studioStartupPrinterName;
+  studioStartupPrinterName = '';
+  return selected;
+});
+
+ipcMain.handle('camera-start', async (event, payload = {}) => {
+  if (payload?.source === 'bambu-studio') return startStudioCamera(event, payload);
+  let id;
+  let operation;
   try {
-    const connectionPayload = resolveManagedCameraPayload(getAccountRuntime, payload);
-    const id = String(
+    let runtime;
+    const connectionPayload = resolveManagedCameraPayload(() => {
+      runtime = getAccountRuntime();
+      return runtime;
+    }, payload);
+    id = String(
       connectionPayload.serialNumber
       || connectionPayload.cloudId
       || connectionPayload.id
@@ -1053,44 +1304,53 @@ ipcMain.handle('camera-start', async (_event, payload = {}) => {
       return { success: false, error: '缺少打印机 IP 或访问码，无法打开摄像头' };
     }
 
+    const managed = Boolean(runtime?.hasManagedDevice(id));
+    const endpoint = { id, legacyIp: payload.legacyIp, ip: connectionPayload.ip, accessCode: connectionPayload.accessCode };
+    operation = { operationId: payload.operationId, sender: event?.sender };
+    cameraStarts.set(id, operation);
     const port = await ensureCameraServer();
+    if (cameraStarts.get(id) !== operation || event?.sender?.isDestroyed?.()
+      || (managed && !isCurrentManagedCamera(endpoint))) {
+      return { success: false, code: 'CAMERA_START_SUPERSEDED' };
+    }
+    retireCameraSource(id);
+    const revision = crypto.randomUUID();
     cameraSources.set(id, {
-      id,
+      ...endpoint,
+      managed,
+      operation,
+      revision,
+      responses: new Set(),
       name: connectionPayload.name || id,
       model: connectionPayload.model || '',
       modelCode: connectionPayload.modelCode || '',
-      ip: connectionPayload.ip,
-      accessCode: connectionPayload.accessCode,
       mode,
       url: streamUrl,
     });
 
     return {
       success: true,
-      url: `http://127.0.0.1:${port}/camera/${encodeURIComponent(id)}?v=${Date.now()}`,
+      url: `http://127.0.0.1:${port}/camera/${encodeURIComponent(id)}?v=${revision}`,
       snapshotUrl: mode === 'chamber-image'
-        ? `http://127.0.0.1:${port}/camera-frame/${encodeURIComponent(id)}?v=${Date.now()}`
+        ? `http://127.0.0.1:${port}/camera-frame/${encodeURIComponent(id)}?v=${revision}`
         : '',
       mode: mode === 'chamber-image' ? 'chamber-image-mjpeg' : 'rtsps-mjpeg',
     };
   } catch (err) {
     return { success: false, error: err.message || '打开摄像头失败' };
+  } finally {
+    if (operation && cameraStarts.get(id) === operation) cameraStarts.delete(id);
   }
 });
 
-ipcMain.handle('camera-stop', async (_event, { serialNumber, id } = {}) => {
+ipcMain.handle('camera-stop', async (event, { serialNumber, id, operationId } = {}) => {
   const key = String(serialNumber || id || '').trim();
-  if (key) {
-    cameraSources.delete(key);
-    stopChamberStream(key);
-  }
+  if (key) stopCameraSource(key, { operationId, sender: event?.sender });
   return { success: true };
 });
 
 ipcMain.handle('camera-stop-all', async () => {
-  cameraSources.clear();
-  stopCameraProcesses();
-  stopChamberStreams();
+  stopAllCameraSources();
   return { success: true };
 });
 

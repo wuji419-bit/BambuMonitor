@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as cameraLifecycle from './cameraStartup.js';
 import {
   buildInitialCameraState,
   activateCameraWorkspace,
@@ -38,6 +39,20 @@ test('starts server-managed cameras without browser credentials', () => {
   assert.deepEqual(state.imageState, { status: 'loading' });
 });
 
+test('desktop custom URL takes precedence over managed discovery while NAS retains its gateway', () => {
+  const source = { key: 'FIXTURE', serverManaged: true, customUrl: 'https://camera.example/fixture.jpg' };
+  const desktop = { ...source, useLocalCustomUrl: true };
+  assert.deepEqual(buildInitialCameraState(desktop), {
+    key: source.key,
+    shouldStart: false,
+    stream: { success: true, mode: 'custom', url: source.customUrl },
+    imageState: { status: 'loading' },
+  });
+  assert.equal(isCameraSourceRetryable(desktop), false);
+  assert.equal(buildInitialCameraState(source).shouldStart, true);
+  assert.equal(isCameraSourceRetryable(source), true);
+});
+
 test('times out a hung camera-start call', async () => {
   await assert.rejects(
     cameraStartWithTimeout(new Promise(() => {}), 5, 'A2L02'),
@@ -66,6 +81,44 @@ test('bounds automatic camera retries', () => {
   assert.equal(getCameraRetryDelay(2), null);
 });
 
+test('overlapping source starts only expose the newest operation', () => {
+  const lifecycle = createCameraWorkspaceLifecycle();
+  lifecycle.activate();
+  const { operation: first } = lifecycle.beginSource('A');
+  const { operation: other } = lifecycle.beginSource('B');
+  const { operation: second, previous } = lifecycle.beginSource('A');
+  assert.equal(previous, first);
+  assert.notEqual(first.operationId, second.operationId);
+  assert.equal(lifecycle.isCurrent(first), false);
+  assert.equal(lifecycle.isCurrent(second), true);
+  assert.equal(lifecycle.isCurrent(other), true);
+  assert.deepEqual(lifecycle.invalidate(), [second, other]);
+  lifecycle.activate();
+  assert.equal(lifecycle.isCurrent(second), false);
+});
+
+test('a timed-out start stops only that operation even if it finishes after a newer start', async () => {
+  const lifecycle = createCameraWorkspaceLifecycle();
+  lifecycle.activate();
+  const { operation: first } = lifecycle.beginSource('A');
+  let finishFirst;
+  const stops = [];
+  const camera = {
+    start: ({ operationId }) => (operationId === first.operationId
+      ? new Promise((resolve) => { finishFirst = resolve; })
+      : Promise.resolve({ success: true })),
+    async stop(payload) { stops.push(payload); },
+  };
+  const start = cameraLifecycle.startCameraOperation;
+  assert.equal(typeof start, 'function');
+  await assert.rejects(start(camera, first, { serialNumber: 'A' }, { timeoutMs: 1 }), /超时/);
+  const { operation: second } = lifecycle.beginSource('A');
+  assert.deepEqual(await start(camera, second, { serialNumber: 'A' }), { success: true });
+  finishFirst({ success: true });
+  await Promise.resolve();
+  assert.deepEqual(stops, [{ serialNumber: 'A', operationId: first.operationId }]);
+});
+
 test('keeps server-managed custom camera sources retryable', () => {
   assert.equal(isCameraSourceRetryable({
     serverManaged: true,
@@ -92,7 +145,8 @@ test('unmount cleanup invalidates pending camera starts and releases timers and 
     restarts += 1;
   }));
   const cleared = [];
-  let stopAllCalls = 0;
+  const stops = [];
+  const { operation } = lifecycle.beginSource('A');
   const cameraWallOpenRef = { current: true };
   const cameraRetryTimersRef = { current: { A: 11, B: 12 } };
   const cameraRetryAttemptsRef = { current: { A: 2 } };
@@ -105,7 +159,7 @@ test('unmount cleanup invalidates pending camera starts and releases timers and 
     cameraRetryAttemptsRef,
     restartCameraRef,
     clearTimeoutImpl: (timer) => cleared.push(timer),
-    stopAll: async () => { stopAllCalls += 1; },
+    camera: { async stop(payload) { stops.push(payload); } },
   });
   resolveStart({ success: true });
   await completion;
@@ -115,7 +169,7 @@ test('unmount cleanup invalidates pending camera starts and releases timers and 
   assert.deepEqual(cameraRetryAttemptsRef.current, {});
   assert.equal(cameraWallOpenRef.current, false);
   assert.equal(restartCameraRef.current, null);
-  assert.equal(stopAllCalls, 1);
+  assert.deepEqual(stops, [{ serialNumber: 'A', operationId: operation.operationId }]);
   assert.equal(stateWrites, 0);
   assert.equal(restarts, 0);
 });
@@ -123,7 +177,7 @@ test('unmount cleanup invalidates pending camera starts and releases timers and 
 test('runtime replacement reactivates camera state after the old runtime cleanup', async () => {
   const lifecycle = createCameraWorkspaceLifecycle();
   const cameraWallOpenRef = { current: true };
-  await cleanupCameraWorkspace({ lifecycle, cameraWallOpenRef, stopAll: async () => {} });
+  await cleanupCameraWorkspace({ lifecycle, cameraWallOpenRef });
   assert.equal(cameraWallOpenRef.current, false);
 
   const token = activateCameraWorkspace({ lifecycle, cameraWallOpenRef });

@@ -1,4 +1,5 @@
 const dgram = require('node:dgram');
+const os = require('node:os');
 const nodeTimers = require('node:timers');
 
 const BAMBU_SEARCH_PACKET = Buffer.from(
@@ -33,10 +34,13 @@ const MODEL_NAMES = Object.freeze({
   'BL-A001': 'A1',
 });
 
+const SSDP_MULTICAST_ADDRESS = '239.255.255.250';
+const BAMBU_NOTIFY_PORT = 1990;
+
 const SEARCH_TARGETS = Object.freeze([
-  Object.freeze({ port: 1900, address: '239.255.255.250' }),
+  Object.freeze({ port: 1900, address: SSDP_MULTICAST_ADDRESS }),
   Object.freeze({ port: 2021, address: '255.255.255.255' }),
-  Object.freeze({ port: 1990, address: '255.255.255.255' }),
+  Object.freeze({ port: BAMBU_NOTIFY_PORT, address: '255.255.255.255' }),
 ]);
 
 function parseBambuDiscoveryMessage(msg, rinfo = {}) {
@@ -103,7 +107,9 @@ function createAbortError() {
 
 function scanBambuPrinters({
   dgramImpl = dgram,
+  networkInterfaces = os.networkInterfaces,
   durationMs = 6000,
+  preserveAddressCandidates = false,
   logger,
   signal,
   timers = nodeTimers,
@@ -127,6 +133,7 @@ function scanBambuPrinters({
     const foundPrinters = [];
     const timeoutIds = new Set();
     let settled = false;
+    let multicastSocket;
 
     const safeLog = (operation, deviceCount) => {
       if (!logger || typeof logger.info !== 'function') return;
@@ -163,6 +170,7 @@ function scanBambuPrinters({
       clearScheduledWork();
       signal?.removeEventListener?.('abort', onAbort);
       removeSocketListeners();
+      closeMulticastListener();
       safelyCloseSocket(listenSocket);
       safelyCloseSocket(searchSocket);
 
@@ -189,6 +197,12 @@ function scanBambuPrinters({
     };
 
     const upsertPrinter = (printer) => {
+      if (preserveAddressCandidates) {
+        if (printer.serial && printer.ip && !foundPrinters.some((candidate) => (
+          candidate.serial === printer.serial && candidate.ip === printer.ip
+        ))) foundPrinters.push(printer);
+        return;
+      }
       let existingIndex = printer.serial
         ? foundPrinters.findIndex((candidate) => candidate.serial === printer.serial)
         : -1;
@@ -210,6 +224,46 @@ function scanBambuPrinters({
         if (printer) upsertPrinter(printer);
       } catch (error) {
         finish(error);
+      }
+    }
+
+    function closeMulticastListener() {
+      const socket = multicastSocket;
+      if (!socket) return;
+      multicastSocket = undefined;
+      socket.removeListener('message', onMessage);
+      safelyCloseSocket(socket);
+    }
+
+    function startMulticastListener() {
+      try {
+        const addresses = new Set();
+        for (const interfaces of Object.values(networkInterfaces())) {
+          for (const { address, family, internal } of interfaces || []) {
+            if (family === 'IPv4' && !internal) addresses.add(address);
+          }
+        }
+        if (!addresses.size) return;
+
+        const socket = dgramImpl.createSocket({ type: 'udp4', reuseAddr: true });
+        multicastSocket = socket;
+        socket.on('message', onMessage);
+        socket.on('error', closeMulticastListener);
+        socket.once('close', () => socket.removeListener('error', closeMulticastListener));
+        socket.bind(BAMBU_NOTIFY_PORT, () => {
+          if (multicastSocket !== socket) return;
+          // An implicit membership can select a VPN or virtual interface.
+          for (const address of addresses) {
+            try {
+              socket.addMembership(SSDP_MULTICAST_ADDRESS, address);
+            } catch {
+              // A departing or multicast-ineligible interface cannot block the others.
+            }
+          }
+        });
+      } catch {
+        // UDP 1990 is supplementary. Keep the original listener and searches running.
+        closeMulticastListener();
       }
     }
 
@@ -263,6 +317,7 @@ function scanBambuPrinters({
 
       schedule(() => finish(), durationMs);
       listenSocket.bind(2021);
+      startMulticastListener();
       searchSocket.bind(() => {
         if (settled) return;
         try {

@@ -10,16 +10,17 @@ import SettingsSheet from './monitor/SettingsSheet';
 import { electronEvents } from '../services/electron';
 import {
   buildCameraStartPayload,
+  buildPrinterCameraSource,
   buildServerCameraConfig,
   createDefaultCameraConfig,
-  getCameraTransport,
   getCameraConfig,
   getCustomCameraUrl,
   getPrinterCameraKey,
-  isServerManagedCameraSource,
-  isAutoCameraSupported,
+  hasStudioCameraSupport,
   mergeCameraConfig,
   saveCameraConfig,
+  STUDIO_CAMERA_SOURCE,
+  takeStudioStartupPrinterName,
 } from '../services/camera';
 import { buildCameraZoomState } from '../utils/cameraZoom';
 import { shouldClearCameraZoom } from '../utils/cameraPresentation';
@@ -34,9 +35,8 @@ import {
 } from '../utils/windowModes';
 import {
   getPrinterConnectionState,
-  getPrinterJobStatus,
-  getPrinterSummary,
-  sortPrintersForDisplay,
+  presentPrintersForDisplay,
+  summarizePrinterPresentation,
 } from '../utils/printerPresentation';
 import {
   shouldRestartCameraAfterImageError,
@@ -47,12 +47,16 @@ import {
   activateCameraWorkspace,
   cameraStartErrorState,
   cameraStartResultState,
-  cameraStartWithTimeout,
   cleanupCameraWorkspace,
   createCameraWorkspaceLifecycle,
-  DEFAULT_CAMERA_START_TIMEOUT_MS,
+  createStudioStartupSelection,
   getCameraRetryDelay,
+  getCurrentCameraState,
   isCameraSourceRetryable,
+  scheduleCameraWallReveal,
+  startCameraOperation,
+  stopCameraOperation,
+  stopCameraWorkspaceSources,
 } from '../utils/cameraStartup';
 import {
   buildIntegrationSnippet,
@@ -69,38 +73,6 @@ import { applySettingsTransaction, updateServerSettingsWhenReady } from '../util
 import { getPreviewViewMode, shouldLoadServerSettings } from '../utils/previewMode';
 import { legacySurfaceDragStyle } from '../utils/windowDragRegions';
 
-const statusMap = {
-  no_ip: ['云端概览', '#8cc8ff', 'rgba(102, 178, 255, 0.14)', 'rgba(102, 178, 255, 0.22)'],
-  cloud_overview: ['云端概览', '#8cc8ff', 'rgba(102, 178, 255, 0.14)', 'rgba(102, 178, 255, 0.22)'],
-  cloud_offline: ['云端离线', '#a9b5c7', 'rgba(255, 255, 255, 0.08)', 'rgba(255, 255, 255, 0.12)'],
-  connecting: ['连接中...', '#8cc8ff', 'rgba(102, 178, 255, 0.14)', 'rgba(102, 178, 255, 0.22)'],
-  connected: ['已连接', '#89d8ff', 'rgba(91, 177, 255, 0.12)', 'rgba(91, 177, 255, 0.2)'],
-  idle: ['闲置', '#dce6f9', 'rgba(255, 255, 255, 0.09)', 'rgba(255, 255, 255, 0.12)'],
-  drying: ['烘干中', '#ffd08a', 'rgba(255, 190, 92, 0.14)', 'rgba(255, 190, 92, 0.22)'],
-  paused: ['已暂停', '#ffd08a', 'rgba(255, 190, 92, 0.14)', 'rgba(255, 190, 92, 0.22)'],
-  preparing: ['准备中', '#a5caff', 'rgba(124, 151, 255, 0.14)', 'rgba(124, 151, 255, 0.22)'],
-  finished: ['已完成', '#78f0b8', 'rgba(59, 214, 139, 0.14)', 'rgba(59, 214, 139, 0.22)'],
-  error: ['异常', '#ff9c9c', 'rgba(255, 107, 107, 0.14)', 'rgba(255, 107, 107, 0.24)'],
-  disconnected: ['已断开', '#ff9c9c', 'rgba(255, 107, 107, 0.14)', 'rgba(255, 107, 107, 0.24)'],
-};
-
-const dotPalette = [
-  ['white', '白', '#f4f6f8'],
-  ['black', '黑', '#1e2128'],
-  ['silver', '银色', '#aab3be'],
-  ['gray', 'grey', '灰', '#8992a0'],
-  ['red', '红', '#e85c58'],
-  ['green', '绿', '#29bc79'],
-  ['blue', '蓝', '#4388f7'],
-  ['yellow', '黄', '#f1c44a'],
-  ['orange', '橙', '#f08e42'],
-  ['purple', 'violet', '紫', '#8b6af2'],
-  ['pink', '粉', '#ee78b8'],
-  ['brown', '棕', '咖', '#966140'],
-  ['gold', '金', '#d0ac4b'],
-  ['clear', 'transparent', '透明', '#b7d3ff'],
-];
-
 const interactive = {
   WebkitAppRegion: 'no-drag',
   display: 'inline-flex',
@@ -108,7 +80,6 @@ const interactive = {
   justifyContent: 'center',
   gap: 6,
   cursor: 'pointer',
-  transition: 'all 0.2s ease',
 };
 
 const VIEW_MODE_KEY = 'bambu_widget_view_mode';
@@ -131,316 +102,13 @@ function getDialogFocusables(dialog) {
 }
 
 function isCloudOverview(printer) {
-  return !printer?.ip && hasCloudStatus(printer);
-}
-
-function statusText(printer) {
-  const connectionState = getPrinterConnectionState(printer);
-  const jobStatus = getPrinterJobStatus(printer) || printer.status;
-
-  if (connectionState === 'reconnecting') {
-    return jobStatus === 'printing'
-      ? `重连中 · ${safeProgress(printer.progress)}%`
-      : '正在重连';
-  }
-  if (['offline', 'error'].includes(connectionState)) return '连接中断';
-
-  if (isCloudOverview(printer)) {
-    if (jobStatus === 'printing') return '云端：打印中';
-    if (jobStatus === 'paused') return '云端：暂停';
-    if (jobStatus === 'preparing') return '云端：准备';
-    if (jobStatus === 'finished') return '云端：完成';
-    if (jobStatus === 'idle') return '云端：空闲';
-    return '云端概览';
-  }
-  if (jobStatus === 'printing') return `${printer.progress || 0}% • ${printer.timeLeft || '--'}`;
-  return (statusMap[jobStatus] || [jobStatus || printer.status || '--'])[0];
-}
-
-function statusStyle(printer) {
-  const connectionState = getPrinterConnectionState(printer);
-  const paletteKey = ['offline', 'error'].includes(connectionState)
-    ? 'disconnected'
-    : (connectionState === 'reconnecting' ? 'connecting' : (getPrinterJobStatus(printer) || printer.status));
-  const [, color = '#dce6f9', background = 'rgba(255,255,255,0.09)', border = 'rgba(255,255,255,0.12)'] = statusMap[paletteKey] || [];
-  return { color, background, border };
-}
-
-function trayColor(tray) {
-  const raw = String(tray?.color || '').replace('#', '').trim();
-  if (raw.length === 8 && raw.slice(0, 6) !== '000000') return `#${raw.slice(0, 6)}`;
-  if (raw.length === 6 && raw !== '000000') return `#${raw}`;
-  const text = `${tray?.name || ''} ${tray?.subBrand || ''} ${tray?.type || ''}`.toLowerCase();
-  const match = dotPalette.find((rule) => rule.slice(0, -1).some((key) => text.includes(key)));
-  return match ? match[match.length - 1] : '#546175';
-}
-
-function amsInfo(printer) {
-  const units = printer?.ams?.units;
-  if (!Array.isArray(units) || units.length === 0) return { text: '', trays: [] };
-  const active = units.find((unit) => unit.index === printer.ams.activeAmsIndex) || units[0];
-  const parts = [];
-  if (Number.isFinite(active?.humidityRaw) && active.humidityRaw > 0) parts.push(`湿度 ${active.humidityRaw}%`);
-  else if (Number.isFinite(active?.humidityIndex) && active.humidityIndex > 0) parts.push(`湿度等级 ${active.humidityIndex}`);
-  if (active?.activeTray && Number.isFinite(active.activeTray.remain) && active.activeTray.remain >= 0) {
-    const remain = active.activeTray.remain;
-    const weight = Number(active.activeTray.trayWeight);
-    parts.push(Number.isFinite(weight) && weight > 0 ? `余量 ${remain}% (${Math.round((weight * remain) / 100)}g)` : `余量 ${remain}%`);
-  }
-
-  const trays = units
-    .flatMap((unit, unitPosition) => {
-      const unitIndex = Number.isFinite(Number(unit?.index)) ? Number(unit.index) : unitPosition;
-      return (unit?.trays || []).map((tray) => ({ tray, unitIndex }));
-    })
-    .filter(({ tray }) => Number.isFinite(tray?.id))
-    .slice(0, 8)
-    .map(({ tray, unitIndex }) => ({
-      id: tray.id,
-      unitIndex,
-      slotId: `${unitIndex}-${tray.id}`,
-      remain: Number.isFinite(Number(tray.remain)) ? Number(tray.remain) : null,
-      color: trayColor(tray),
-    }));
-
-  return { text: parts.join(' · '), trays };
-}
-
-function infoLine(printer, { showRawAddress = true } = {}) {
-  if (hasCloudStatus(printer)) {
-    const cloudLabel = statusText(printer).replace('云端：', '');
-    return {
-      left: cloudLabel && cloudLabel !== '云端概览'
-        ? `云端状态：${cloudLabel}`
-        : '云端状态已启用',
-      right: showRawAddress && printer.ip
-        ? `IP ${printer.ip}`
-        : (hasPrinterLocalAddress(printer) ? '已配置本地地址' : 'IP 仅用于摄像头/本地直连'),
-    };
-  }
-
-  if (isCloudOverview(printer)) {
-    const cloudLabel = statusText(printer).replace('云端：', '');
-    return {
-      left: cloudLabel === '云端概览' ? '未识别本地 IP' : `云端状态：${cloudLabel}`,
-      right: '本地实时需填写这台电脑可访问的 IP',
-    };
-  }
-
-  const left = printer.filename || '等待任务下发';
-  const right = [];
-  if (printer.layer) right.push(`层 ${printer.layer}`);
-  if (printer.speed) right.push(`速度 ${printer.speed}%`);
-  return { left, right: right.join(' · ') || `预计剩余 ${printer.timeLeft || '--'}` };
-}
-
-function safeProgress(value) {
-  return Math.max(0, Math.min(Number(value) || 0, 100));
+  return !hasPrinterLocalAddress(printer) && hasCloudStatus(printer);
 }
 
 function formatDeviceSyncTime(timestamp) {
   const value = Number(timestamp);
   if (!Number.isFinite(value) || value <= 0) return '尚未同步设备';
   return `设备同步于 ${new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
-}
-
-function formatTemperatureValue(value) {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0 ? `${Math.round(numeric)}°` : '--';
-}
-
-function temperatureText(printer) {
-  const temperature = printer.temperature || {};
-  if (isCloudOverview(printer) && !Number(temperature.nozzle) && !Number(temperature.bed)) {
-    return '等待实时温度';
-  }
-  return `喷嘴 ${formatTemperatureValue(temperature.nozzle)} · 热床 ${formatTemperatureValue(temperature.bed)}`;
-}
-
-function progressPalette(status) {
-  switch (status) {
-    case 'printing':
-      return {
-        text: '#d8fff1',
-        badge: 'rgba(74, 226, 170, 0.14)',
-        border: 'rgba(112, 238, 194, 0.22)',
-        track: 'linear-gradient(180deg, rgba(13, 29, 37, 0.96), rgba(8, 17, 27, 0.98))',
-        fill: 'linear-gradient(90deg, #55e4a5 0%, #6cf1cb 45%, #7faeff 100%)',
-        glow: 'rgba(83, 235, 183, 0.34)',
-        cap: '#ebfffb',
-      };
-    case 'drying':
-      return {
-        text: '#fff0c7',
-        badge: 'rgba(255, 190, 92, 0.14)',
-        border: 'rgba(255, 199, 112, 0.24)',
-        track: 'linear-gradient(180deg, rgba(38, 28, 12, 0.96), rgba(24, 17, 8, 0.98))',
-        fill: 'linear-gradient(90deg, #f2b34f 0%, #ffd66d 52%, #fff0a8 100%)',
-        glow: 'rgba(255, 197, 92, 0.3)',
-        cap: '#fff7dc',
-      };
-    case 'finished':
-      return {
-        text: '#dfffea',
-        badge: 'rgba(84, 226, 151, 0.14)',
-        border: 'rgba(120, 240, 181, 0.22)',
-        track: 'linear-gradient(180deg, rgba(15, 28, 24, 0.96), rgba(10, 19, 17, 0.98))',
-        fill: 'linear-gradient(90deg, #58d98b 0%, #7aefb6 48%, #9bffda 100%)',
-        glow: 'rgba(88, 226, 145, 0.26)',
-        cap: '#effff5',
-      };
-    case 'paused':
-      return {
-        text: '#ffe4bd',
-        badge: 'rgba(255, 186, 92, 0.14)',
-        border: 'rgba(255, 196, 118, 0.22)',
-        track: 'linear-gradient(180deg, rgba(35, 24, 12, 0.96), rgba(24, 16, 8, 0.98))',
-        fill: 'linear-gradient(90deg, #f0a642 0%, #ffd072 54%, #ffe2a1 100%)',
-        glow: 'rgba(255, 188, 95, 0.26)',
-        cap: '#fff3da',
-      };
-    case 'preparing':
-    case 'connecting':
-      return {
-        text: '#dfeeff',
-        badge: 'rgba(113, 175, 255, 0.14)',
-        border: 'rgba(131, 192, 255, 0.22)',
-        track: 'linear-gradient(180deg, rgba(16, 25, 40, 0.96), rgba(9, 15, 26, 0.98))',
-        fill: 'linear-gradient(90deg, #69a9ff 0%, #7bc7ff 55%, #99e1ff 100%)',
-        glow: 'rgba(111, 178, 255, 0.24)',
-        cap: '#eef6ff',
-      };
-    case 'error':
-    case 'disconnected':
-    case 'no_ip':
-      return {
-        text: '#ffd8d8',
-        badge: 'rgba(255, 120, 120, 0.12)',
-        border: 'rgba(255, 146, 146, 0.2)',
-        track: 'linear-gradient(180deg, rgba(39, 20, 22, 0.96), rgba(24, 12, 14, 0.98))',
-        fill: 'linear-gradient(90deg, #ff7c7c 0%, #ff9f7d 52%, #ffd18f 100%)',
-        glow: 'rgba(255, 126, 126, 0.22)',
-        cap: '#fff0ee',
-      };
-    default:
-      return {
-        text: '#eef5ff',
-        badge: 'rgba(255, 255, 255, 0.08)',
-        border: 'rgba(255, 255, 255, 0.14)',
-        track: 'linear-gradient(180deg, rgba(17, 26, 39, 0.96), rgba(10, 16, 26, 0.98))',
-        fill: 'linear-gradient(90deg, #90a3bf 0%, #a9bbd4 52%, #c6d7ee 100%)',
-        glow: 'rgba(188, 205, 228, 0.18)',
-        cap: '#f8fbff',
-      };
-  }
-}
-
-function ProgressBar({ progress, status = 'idle', compact = false }) {
-  const safeProgress = Math.max(0, Math.min(Number(progress) || 0, 100));
-  const palette = progressPalette(status);
-  const height = compact ? 8 : 10;
-  const capSize = compact ? 10 : 14;
-  const segmentWidth = compact ? 20 : 24;
-
-  return (
-    <div
-      style={{
-        position: 'relative',
-        height,
-        overflow: 'hidden',
-        borderRadius: 999,
-        background: palette.track,
-        border: `1px solid ${palette.border}`,
-        boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08), inset 0 -8px 16px rgba(3,9,18,0.42)',
-      }}
-    >
-      <div
-        style={{
-          position: 'absolute',
-          inset: 0,
-          background: 'linear-gradient(180deg, rgba(255,255,255,0.13), rgba(255,255,255,0) 46%)',
-          opacity: 0.6,
-        }}
-      />
-      <div
-        style={{
-          position: 'absolute',
-          inset: 0,
-          backgroundImage: `repeating-linear-gradient(90deg, rgba(255,255,255,0.07) 0 1px, transparent 1px ${segmentWidth}px)`,
-          opacity: 0.32,
-        }}
-      />
-      <div
-        style={{
-          position: 'relative',
-          width: `${safeProgress}%`,
-          height: '100%',
-          borderRadius: 999,
-          background: palette.fill,
-          boxShadow: `0 0 0 1px rgba(255,255,255,0.08), 0 0 22px ${palette.glow}`,
-          overflow: 'visible',
-          transition: 'width 0.45s cubic-bezier(0.22, 1, 0.36, 1)',
-        }}
-      >
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            borderRadius: 999,
-            background: 'linear-gradient(180deg, rgba(255,255,255,0.42), rgba(255,255,255,0.04) 42%, rgba(255,255,255,0) 100%)',
-            opacity: 0.56,
-          }}
-        />
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            borderRadius: 999,
-            backgroundImage: 'repeating-linear-gradient(112deg, rgba(255,255,255,0.24) 0 12px, rgba(255,255,255,0.04) 12px 22px)',
-            opacity: status === 'printing' ? 0.36 : 0.18,
-            mixBlendMode: 'screen',
-          }}
-        />
-        {safeProgress > 2 ? (
-          <div
-            style={{
-              position: 'absolute',
-              right: compact ? 1 : 2,
-              top: '50%',
-              transform: 'translate(50%, -50%)',
-              width: capSize,
-              height: capSize,
-              borderRadius: '50%',
-              background: palette.cap,
-              boxShadow: `0 0 0 1px rgba(255,255,255,0.16), 0 0 ${compact ? 10 : 16}px ${palette.glow}`,
-            }}
-          />
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function StatusBadge({ printer, compact = false }) {
-  const { color, background, border } = statusStyle(printer);
-  return (
-    <span
-      style={{
-        ...interactive,
-        minWidth: compact ? 90 : 104,
-        minHeight: compact ? 30 : 32,
-        padding: compact ? '0 10px' : '0 12px',
-        borderRadius: 999,
-        fontSize: 12,
-        fontWeight: 600,
-        color,
-        background,
-        border: `1px solid ${border}`,
-      }}
-    >
-      {statusText(printer)}
-    </span>
-  );
 }
 
 async function copyTextToClipboard(text) {
@@ -469,6 +137,7 @@ export default function PrinterWidget({
   printers,
   isPreviewMode = false,
   onUpdateIp,
+  onReconnect,
   onRefreshDevices,
   isRefreshingDevices = false,
   lastDeviceSyncAt = 0,
@@ -506,6 +175,7 @@ export default function PrinterWidget({
   const [notificationFeedback, setNotificationFeedback] = useState('');
   const [testingTargetId, setTestingTargetId] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [startupCameraRevealKey, setStartupCameraRevealKey] = useState('');
   const [cameraConfig, setCameraConfig] = useState(() => createDefaultCameraConfig());
   const [cameraStreams, setCameraStreams] = useState({});
   const [cameraImageStates, setCameraImageStates] = useState({});
@@ -514,6 +184,7 @@ export default function PrinterWidget({
   const [startupEnabled, setStartupEnabledState] = useState(false);
   const [startupFeedback, setStartupFeedback] = useState('');
   const cameraWallOpenRef = useRef(false);
+  const cameraGridRef = useRef(null);
   const hasAutoOpenedCameraRef = useRef(false);
   const cameraRetryAttemptsRef = useRef({});
   const cameraRetryTimersRef = useRef({});
@@ -521,6 +192,8 @@ export default function PrinterWidget({
   const restartCameraRef = useRef(null);
   const cameraLifecycleRef = useRef(null);
   if (!cameraLifecycleRef.current) cameraLifecycleRef.current = createCameraWorkspaceLifecycle();
+  const studioStartupRef = useRef(null);
+  if (!studioStartupRef.current) studioStartupRef.current = createStudioStartupSelection(takeStudioStartupPrinterName);
   const nativeModeRef = useRef(viewMode);
   const submittingIpRef = useRef(submittingIp);
   const settingsDialogRef = useRef(null);
@@ -528,56 +201,52 @@ export default function PrinterWidget({
 
   const isCompact = viewMode === 'compact';
   const isMini = viewMode === 'mini';
+  const studioCameraSupported = !isPreviewMode && hasStudioCameraSupport(runtime);
+  const cameraSources = useMemo(() => printers.map((printer) => buildPrinterCameraSource(runtime, cameraConfig, printer, { preview: isPreviewMode }))
+    .filter(({ key }) => key), [printers, runtime, cameraConfig, isPreviewMode]);
+  const cameraSourceKey = JSON.stringify(cameraSources);
+  const visibleCameras = Object.fromEntries(cameraSources.map((source) => [source.key,
+    getCurrentCameraState(source, cameraStreams[source.key], cameraImageStates[source.key]),
+  ]));
   const zoomPrinter = cameraZoomKey ? printers.find((printer) => getPrinterCameraKey(printer) === cameraZoomKey) : null;
-  const zoomState = cameraZoomKey ? buildCameraZoomState({ key: cameraZoomKey, printer: zoomPrinter, stream: cameraStreams[cameraZoomKey], imageState: cameraImageStates[cameraZoomKey], purpose: 'zoom' }) : null;
-  const isCameraZoomActive = Boolean(zoomState?.canZoom);
-  const zoomClearNeeded = shouldClearCameraZoom({ selectedKey: cameraZoomKey, printer: zoomPrinter, zoomState });
+  const zoomCamera = visibleCameras[cameraZoomKey];
+  const zoomState = cameraZoomKey ? buildCameraZoomState({ key: cameraZoomKey, printer: zoomPrinter, ...zoomCamera, purpose: 'zoom' }) : null;
+  const zoomClearNeeded = shouldClearCameraZoom({
+    selectedKey: cameraZoomKey, printer: zoomPrinter, zoomState,
+    keepOpen: zoomState?.isStudioSource || zoomCamera?.stream?.pending,
+  });
+  const isCameraZoomActive = Boolean(cameraZoomKey && !zoomClearNeeded);
   const nativeMode = isCameraZoomActive ? 'zoom' : (cameraOpen ? 'full' : viewMode);
   const activeDialog = ipDialog ? 'ip' : (settingsOpen ? 'settings' : '');
   const isFullPanel = !cameraOpen && !settingsOpen && !ipDialog && !isMini && !isCompact;
-  const displayPrinters = sortPrintersForDisplay(printers);
-  const summary = getPrinterSummary(printers);
+  const [presentationTick, advancePresentationTick] = useState(0);
+  useEffect(() => {
+    const clock = setInterval(() => advancePresentationTick((tick) => tick + 1), 15_000);
+    return () => clearInterval(clock);
+  }, []);
+  // The tick refreshes countdowns, and new telemetry samples the clock when it renders.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const devices = useMemo(() => presentPrintersForDisplay(printers), [printers, presentationTick]);
+  const displayPrinters = useMemo(() => devices.map(({ printer }) => printer), [devices]);
+  const summary = summarizePrinterPresentation(devices.map(({ activity }) => activity));
   const onlineCount = summary.online;
   const reconnectingCount = summary.reconnecting;
   const cloudOverviewCount = displayPrinters.filter((printer) => isCloudOverview(printer)).length;
   const deviceSyncCopy = deviceSyncError
     ? `同步失败：${deviceSyncError}`
     : (isRefreshingDevices ? '正在同步设备...' : formatDeviceSyncTime(lastDeviceSyncAt));
-  const displayInfoLine = (printer) => infoLine(printer, { showRawAddress: isElectron });
-  const serverManagedCameraSource = isServerManagedCameraSource(runtime, capabilities);
-  const cameraSourceKey = useMemo(() => JSON.stringify(printers.map((printer) => {
-    const key = getPrinterCameraKey(printer);
-    return {
-      key,
-      cloudId: printer.cloudId || '',
-      name: printer.name || '',
-      model: printer.model || printer.modelCode || '',
-      modelCode: printer.modelCode || '',
-      ip: printer.ip || '',
-      hasLocalAddress: Boolean(printer.hasLocalAddress),
-      accessCode: printer.accessCode || '',
-      customUrl: getCustomCameraUrl(cameraConfig, printer),
-      cameraMode: getCameraTransport(printer),
-      autoCameraSupported: isAutoCameraSupported(printer),
-      serverManaged: serverManagedCameraSource,
-    };
-  })), [printers, cameraConfig, serverManagedCameraSource]);
   cameraWallOpenRef.current = cameraOpen;
   nativeModeRef.current = nativeMode;
   submittingIpRef.current = submittingIp;
 
-  const updateCameraState = (key, nextState, operationToken = null) => {
-    if (
-      !key
-      || !nextState
-      || !cameraWallOpenRef.current
-      || operationToken !== null && !cameraLifecycleRef.current.isCurrent(operationToken)
-    ) return;
-    setCameraStreams((prev) => ({ ...prev, [key]: nextState.stream }));
-    setCameraImageStates((prev) => ({ ...prev, [key]: nextState.imageState }));
+  const updateCameraState = (key, nextState, operation) => {
+    const isCurrent = () => cameraWallOpenRef.current && cameraLifecycleRef.current.isCurrent(operation);
+    if (!isCurrent()) return;
+    setCameraStreams((prev) => isCurrent() ? { ...prev, [key]: nextState.stream } : prev);
+    setCameraImageStates((prev) => isCurrent() ? { ...prev, [key]: nextState.imageState } : prev);
   };
 
-  const restartCameraSource = async (sourceOrKey, { stopFirst = true } = {}) => {
+  const restartCameraSource = async (sourceOrKey) => {
     let sources = [];
     try {
       sources = JSON.parse(cameraSourceKey);
@@ -587,45 +256,46 @@ export default function PrinterWidget({
     const source = typeof sourceOrKey === 'string'
       ? sources.find((item) => item.key === sourceOrKey)
       : sourceOrKey;
-    const operationToken = cameraLifecycleRef.current.capture();
-    if (!source?.key || operationToken === null || !cameraWallOpenRef.current) return;
+    const lifecycle = cameraLifecycleRef.current;
+    const generation = lifecycle.capture();
+    if (!source?.key || generation === null || !cameraWallOpenRef.current || !lifecycle.isDesiredSource(source)) return;
 
     const initialState = buildInitialCameraState(source);
     if (!initialState) return;
 
     if (!initialState.shouldStart) {
-      if (source.customUrl) {
-        const separator = source.customUrl.includes('?') ? '&' : '?';
+      if (initialState.stream.mode === 'custom' && !/^(?:blob|data):/i.test(source.customUrl)) {
+        const hashAt = source.customUrl.indexOf('#');
+        const base = hashAt < 0 ? source.customUrl : source.customUrl.slice(0, hashAt);
+        const hash = hashAt < 0 ? '' : source.customUrl.slice(hashAt);
+        const separator = base.includes('?') ? '&' : '?';
         updateCameraState(source.key, {
-          stream: { success: true, url: `${source.customUrl}${separator}bambuRetry=${Date.now()}`, mode: 'custom' },
+          stream: { success: true, url: `${base}${separator}bambuRetry=${Date.now()}${hash}`, mode: 'custom' },
           imageState: { status: 'loading' },
-        }, operationToken);
+        }, generation);
       } else {
-        updateCameraState(source.key, initialState, operationToken);
+        updateCameraState(source.key, initialState, generation);
       }
       return;
     }
 
-    updateCameraState(source.key, initialState, operationToken);
+    const { operation, previous } = lifecycle.beginSource(source.key);
+    updateCameraState(source.key, initialState, operation);
+    const stopped = stopCameraOperation(runtime.camera, previous);
+    if (source.source === STUDIO_CAMERA_SOURCE && previous) {
+      await stopped;
+      if (!lifecycle.isCurrent(operation)) return;
+    }
     try {
-      if (stopFirst) {
-        await runtime.camera.stop({ serialNumber: source.key });
-        if (!cameraLifecycleRef.current.isCurrent(operationToken)) return;
-      }
-      const result = await cameraStartWithTimeout(
-        runtime.camera.start(buildCameraStartPayload(runtime, source)),
-        DEFAULT_CAMERA_START_TIMEOUT_MS,
-        source.name || source.key,
+      const result = await startCameraOperation(
+        runtime.camera, operation, buildCameraStartPayload(runtime, source),
+        { label: source.name || source.key },
       );
-      if (!cameraLifecycleRef.current.isCurrent(operationToken)) {
-        runtime.camera.stop({ serialNumber: source.key }).catch(() => {});
-        return;
-      }
-      updateCameraState(source.key, cameraStartResultState(result), operationToken);
+      const state = cameraStartResultState(result, source);
+      if (source.source === STUDIO_CAMERA_SOURCE && !state.stream.success) void stopCameraOperation(runtime.camera, operation);
+      updateCameraState(source.key, state, operation);
     } catch (error) {
-      if (cameraLifecycleRef.current.isCurrent(operationToken)) {
-        updateCameraState(source.key, cameraStartErrorState(error), operationToken);
-      }
+      updateCameraState(source.key, cameraStartErrorState(error, source), operation);
     }
   };
 
@@ -652,13 +322,13 @@ export default function PrinterWidget({
     }, delay);
   }, []);
 
-  const retryCamera = (printer) => {
+  const retryCamera = useCallback((printer) => {
     const key = getPrinterCameraKey(printer);
     if (!key) return;
     clearCameraRetryTimer(key);
     cameraRetryAttemptsRef.current[key] = 0;
     restartCameraRef.current?.(key);
-  };
+  }, [clearCameraRetryTimer]);
 
   const closeCameraZoom = useCallback(() => setCameraZoomKey(''), []);
   const openCameraZoom = useCallback((key) => {
@@ -730,7 +400,8 @@ export default function PrinterWidget({
     if (!loadsServerSettings) {
       setSettingsReady(true);
       setNotificationConfig(getNotificationConfig());
-      setCameraConfig(getCameraConfig());
+      const local = getCameraConfig();
+      setCameraConfig(studioCameraSupported ? local : buildServerCameraConfig(local));
       return undefined;
     }
 
@@ -741,7 +412,7 @@ export default function PrinterWidget({
       .then((result) => {
         if (cancelled) return;
         if (!result?.success) throw new Error(result?.error || '读取设置失败');
-        setCameraConfig((current) => mergeCameraConfig(current, result.settings?.camera));
+        setCameraConfig((current) => buildServerCameraConfig(mergeCameraConfig(current, result.settings?.camera)));
         setNotificationConfig((current) => mergeNotificationConfig(current, result.settings?.notifications));
         setSettingsReady(true);
       })
@@ -749,7 +420,7 @@ export default function PrinterWidget({
         if (!cancelled) setNotificationFeedback(error?.message || '读取设置失败');
       });
     return () => { cancelled = true; };
-  }, [loadsServerSettings, runtime]);
+  }, [loadsServerSettings, runtime, studioCameraSupported]);
 
   useEffect(() => {
     if (!capabilities.startup) return undefined;
@@ -769,6 +440,34 @@ export default function PrinterWidget({
       cancelled = true;
     };
   }, [capabilities.startup, runtime]);
+
+  useEffect(() => {
+    if (!studioCameraSupported || !runtime?.accounts || !lastDeviceSyncAt || settingsOpen) return undefined;
+    return studioStartupRef.current.run(printers, (studioPrinterKey, { openWorkspace }) => {
+      const saved = getCameraConfig();
+      if (saved.studioPrinterKey !== studioPrinterKey) {
+        try {
+          saveCameraConfig({ studioPrinterKey }, { studioBindingOnly: true });
+        } catch {
+          return; // Do not apply a startup selection that could not be persisted.
+        }
+      }
+      setCameraConfig((current) => mergeCameraConfig(current, { studioPrinterKey }));
+      if (saved.autoOpen) hasAutoOpenedCameraRef.current = true;
+      // This changes the App page only, preserving the saved monitor layout and leaving focus alone.
+      if (openWorkspace) {
+        setStartupCameraRevealKey(studioPrinterKey);
+        setCameraOpen(true);
+      }
+    });
+  }, [lastDeviceSyncAt, printers, runtime, settingsOpen, studioCameraSupported]);
+
+  useEffect(() => {
+    if (!startupCameraRevealKey || !cameraOpen || isCameraZoomActive || !cameraGridRef.current) return undefined;
+    return scheduleCameraWallReveal(cameraGridRef.current, startupCameraRevealKey, {
+      onDone: () => setStartupCameraRevealKey(''),
+    });
+  }, [cameraOpen, isCameraZoomActive, startupCameraRevealKey]);
 
   useEffect(() => {
     if (!cameraConfig.autoOpen) {
@@ -798,10 +497,11 @@ export default function PrinterWidget({
     const frame = requestAnimationFrame(() => {
       const cards = document.querySelectorAll('[data-camera-card]');
       const card = [...cards].find((element) => element.getAttribute('data-camera-card') === originKey);
+      const zoomButton = card?.querySelector('.camera-media__zoom');
       const grid = document.querySelector('[data-testid="camera-grid"]');
       const cameraTab = document.querySelector('[data-testid="camera-tab"]');
-      const target = card instanceof HTMLElement
-        ? card
+      const target = zoomButton instanceof HTMLElement
+        ? zoomButton
         : grid instanceof HTMLElement
           ? grid
           : cameraTab instanceof HTMLElement
@@ -914,8 +614,8 @@ export default function PrinterWidget({
       return undefined;
     }
     activateCameraWorkspace({ lifecycle, cameraWallOpenRef });
-    return () => lifecycle.invalidate();
-  }, [cameraOpen, cameraSourceKey, runtime]);
+    return () => { void stopCameraWorkspaceSources(lifecycle, runtime.camera); };
+  }, [cameraOpen, runtime]);
 
   useEffect(() => () => {
     void cleanupCameraWorkspace({
@@ -925,71 +625,55 @@ export default function PrinterWidget({
       cameraRetryAttemptsRef,
       restartCameraRef,
       clearTimeoutImpl: window.clearTimeout.bind(window),
-      stopAll: () => runtime.camera.stopAll(),
+      camera: runtime.camera,
     });
   }, [runtime]);
 
   useEffect(() => {
-    if (!cameraOpen) {
-      return undefined;
+    if (!cameraOpen) return;
+    const lifecycle = cameraLifecycleRef.current;
+    const generation = lifecycle.capture();
+    if (generation === null) return;
+    const sources = JSON.parse(cameraSourceKey).filter(({ key }) => key);
+    const { changed, removed, retired } = lifecycle.updateSources(sources);
+    if (!changed.length && !removed.length) return;
+
+    for (const key of [...removed, ...changed.map((source) => source.key)]) {
+      clearCameraRetryTimer(key);
+      delete cameraRetryAttemptsRef.current[key];
     }
-
-    let cancelled = false;
-
-    const startCameraStreams = () => {
-      setCameraFeedback('');
-      Object.values(cameraRetryTimersRef.current).forEach((timer) => window.clearTimeout(timer));
-      cameraRetryTimersRef.current = {};
-      cameraRetryAttemptsRef.current = {};
-      const initialStreams = {};
-      const initialImageStates = {};
-      const startableSources = [];
-      let sources = [];
-
-      try {
-        sources = JSON.parse(cameraSourceKey);
-      } catch {
-        sources = [];
+    setCameraFeedback('');
+    const initialStreams = {};
+    const initialImageStates = {};
+    const startableSources = [];
+    for (const source of changed) {
+      const state = buildInitialCameraState(source);
+      if (source.preview) {
+        initialStreams[state.key] = { success: false, error: '演示模式不连接真实摄像头' };
+        initialImageStates[state.key] = { status: 'preview', message: '演示模式不连接真实摄像头' };
+      } else {
+        initialStreams[state.key] = state.stream;
+        initialImageStates[state.key] = state.imageState;
+        if (state.shouldStart) startableSources.push(source);
       }
+    }
+    const applyChanges = (current, initial) => {
+      const next = { ...current, ...initial };
+      for (const key of removed) delete next[key];
+      return next;
+    };
+    setCameraStreams((current) => applyChanges(current, initialStreams));
+    setCameraImageStates((current) => applyChanges(current, initialImageStates));
 
-      for (const source of sources) {
-        const initialState = buildInitialCameraState(source);
-        if (!initialState) continue;
-        if (isPreviewMode) {
-          initialStreams[initialState.key] = {
-            success: false,
-            error: '演示模式不连接真实摄像头',
-          };
-          initialImageStates[initialState.key] = {
-            status: 'preview',
-            message: '演示模式不连接真实摄像头',
-          };
-          continue;
+    Promise.all(retired.map((operation) => stopCameraOperation(runtime.camera, operation)))
+      .then(() => mapWithConcurrency(startableSources, 2, async (source) => {
+        if (lifecycle.isCurrent(generation) && lifecycle.isDesiredSource(source)) {
+          await restartCameraRef.current?.(source);
         }
-        initialStreams[initialState.key] = initialState.stream;
-        initialImageStates[initialState.key] = initialState.imageState;
-        if (initialState.shouldStart) startableSources.push(source);
-      }
-
-      if (!cancelled) {
-        setCameraStreams(initialStreams);
-        setCameraImageStates(initialImageStates);
-      }
-
-      mapWithConcurrency(startableSources, 2, async (source) => {
-        if (cancelled) return;
-        await restartCameraRef.current?.(source, { stopFirst: false });
-      }).catch((error) => {
-        if (!cancelled) setCameraFeedback(error?.message || '摄像头启动失败');
+      })).catch((error) => {
+        if (lifecycle.isCurrent(generation)) setCameraFeedback(error?.message || '摄像头启动失败');
       });
-    };
-
-    startCameraStreams();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [cameraOpen, cameraSourceKey, isPreviewMode, runtime]);
+  }, [cameraOpen, cameraSourceKey, clearCameraRetryTimer, runtime]);
 
   useEffect(() => {
     if (cameraOpen) return undefined;
@@ -998,7 +682,6 @@ export default function PrinterWidget({
     cameraRetryAttemptsRef.current = {};
     setCameraStreams({});
     setCameraImageStates({});
-    runtime.camera.stopAll().catch(() => {});
     return undefined;
   }, [cameraOpen, runtime]);
 
@@ -1081,8 +764,8 @@ export default function PrinterWidget({
     };
   }, [capabilities.nativeWindow, persistWindowBounds]);
 
-  const openIpDialog = (printer) => {
-    setIpDialog({ serial: printer.dev_id, name: printer.name, value: printer.ip || '' });
+  const openIpDialog = (printer, displayName) => {
+    setIpDialog({ serial: printer.dev_id, name: displayName, value: printer.ip || '' });
     setIpDialogError('');
   };
 
@@ -1104,8 +787,9 @@ export default function PrinterWidget({
     setSubmittingIp(true);
     setIpDialogError('');
     try {
-      await onUpdateIp(ipDialog.serial, value);
-      setIpDialog(null);
+      const message = await onUpdateIp(ipDialog.serial, value);
+      if (message) setIpDialogError(message);
+      else setIpDialog(null);
     } catch (error) {
       setIpDialogError(error?.message || '连接失败，请检查 IP 或访问码');
     } finally {
@@ -1148,7 +832,9 @@ export default function PrinterWidget({
       isAlwaysOnTop: Boolean(draft.isAlwaysOnTop),
       windowOpacity: Math.min(1, Math.max(0.5, Number(draft.windowOpacity) || 1)),
       startupEnabled: Boolean(draft.startupEnabled),
-      cameraConfig: draft.cameraConfig || createDefaultCameraConfig(),
+      cameraConfig: studioCameraSupported
+        ? mergeCameraConfig(undefined, draft.cameraConfig)
+        : buildServerCameraConfig(draft.cameraConfig),
       notificationConfig: draft.notificationConfig || createDefaultNotificationConfig(),
     };
 
@@ -1162,7 +848,7 @@ export default function PrinterWidget({
         },
       });
       if (!result?.success) throw new Error(result?.error || '保存设置失败');
-      setCameraConfig((current) => mergeCameraConfig(current, result.settings?.camera || next.cameraConfig));
+      setCameraConfig((current) => buildServerCameraConfig(mergeCameraConfig(current, result.settings?.camera || next.cameraConfig)));
       setNotificationConfig((current) => mergeNotificationConfig(
         current,
         result.settings?.notifications || next.notificationConfig,
@@ -1176,6 +862,9 @@ export default function PrinterWidget({
       if (!result?.success) throw new Error(result?.error || '设置开机启动失败');
       setStartupEnabledState(Boolean(result.enabled));
     };
+    if (next.cameraConfig.studioPrinterKey !== original.cameraConfig.studioPrinterKey) {
+      studioStartupRef.current.bindingChanged();
+    }
     await applySettingsTransaction({
       startupChanged: next.startupEnabled !== original.startupEnabled,
       applyStartup: () => setStartup(next.startupEnabled),
@@ -1211,6 +900,8 @@ export default function PrinterWidget({
   };
 
   const changeViewMode = (mode) => {
+    studioStartupRef.current.workspaceChanged();
+    setStartupCameraRevealKey('');
     closeCameraZoom();
     setCameraOpen(false);
     setSettingsOpen(false);
@@ -1220,6 +911,8 @@ export default function PrinterWidget({
   };
 
   const changeWorkspaceTab = (tab) => {
+    studioStartupRef.current.workspaceChanged();
+    setStartupCameraRevealKey('');
     closeCameraZoom();
     setViewMode('full');
     if (tab === 'cameras') {
@@ -1243,59 +936,49 @@ export default function PrinterWidget({
     });
   };
 
-  const renderAction = (printer, compact = false) => {
-    const buttonStyle = {
-      ...interactive,
-      minWidth: compact ? 92 : 102,
-      height: compact ? 30 : 32,
-      padding: compact ? '0 10px' : '0 12px',
-      borderRadius: 999,
-      fontSize: 12,
-      fontWeight: 600,
-    };
-
-    if (shouldPromptForPrinterIp(printer)) {
-      return (
-        <button
-          type="button"
-          onClick={() => openIpDialog(printer)}
-          style={{ ...buttonStyle, color: '#ffd287', background: 'rgba(255,183,77,0.14)', border: '1px solid rgba(255,183,77,0.24)' }}
-          title="未识别本地 IP，填写后会记住并自动连接实时监控"
-        >
-          填 IP
-        </button>
-      );
-    }
-
-    if (['offline', 'error'].includes(getPrinterConnectionState(printer)) && printer.ip) {
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            // Failure details already land on the card state; swallow the re-thrown
-            // rejection so a failed reconnect does not surface as an unhandled error.
-            Promise.resolve(onUpdateIp(printer.dev_id, printer.ip)).catch(() => {});
-          }}
-          style={{ ...buttonStyle, color: '#9ac8ff', background: 'rgba(70,136,255,0.14)', border: '1px solid rgba(70,136,255,0.22)' }}
-          title={printer.errorMsg || '重新连接打印机'}
-        >
-          <RefreshCw size={13} />
-          重连
-        </button>
-      );
-    }
-
-    return <StatusBadge printer={printer} compact={compact} />;
+  const renderAction = (printer, activity) => {
+    const needsIp = shouldPromptForPrinterIp(printer);
+    const canEditIp = onUpdateIp && (needsIp || (isElectron && runtime.accounts));
+    const canReconnect = !needsIp && ['offline', 'error'].includes(getPrinterConnectionState(printer))
+      && (onReconnect || (onUpdateIp && printer.ip));
+    const ipLabel = needsIp ? '填 IP' : '改 IP';
+    if (!canEditIp && !canReconnect) return null;
+    return (
+      <>
+        {canEditIp && (
+          <button type="button" onClick={() => openIpDialog(printer, activity.displayName)} className="printer-action"
+            aria-label={ipLabel + ' ' + activity.displayName}
+            title="为此打印机设置局域网地址">
+            {ipLabel}
+          </button>
+        )}
+        {canReconnect && (
+          <button
+            type="button"
+            className="printer-action"
+            aria-label={'重连 ' + activity.displayName}
+            onClick={() => {
+              const attempt = onReconnect ? onReconnect(printer) : onUpdateIp(printer.dev_id, printer.ip);
+              Promise.resolve(attempt).catch(() => {});
+            }}
+            title={printer.errorMsg || '重新连接打印机'}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            重连
+          </button>
+        )}
+      </>
+    );
   };
 
-  const zoomCustomUrl = zoomPrinter ? getCustomCameraUrl(cameraConfig, zoomPrinter) : '';
+  const zoomCustomUrl = zoomPrinter && !zoomState?.isStudioSource ? getCustomCameraUrl(cameraConfig, zoomPrinter) : '';
   const renderCameraView = () => (
     <div className="camera-workspace">
       {cameraFeedback ? <div className="camera-feedback" role="status">{cameraFeedback}</div> : null}
       {isCameraZoomActive ? (
-        <CameraZoom key={cameraZoomKey} zoomState={zoomState} imageKey={cameraZoomKey} imageState={cameraImageStates[cameraZoomKey]} customUrl={zoomCustomUrl} showRawAddress={isElectron} onClose={closeCameraZoom} onImageStateChange={setCameraImageStates} />
+        <CameraZoom key={cameraZoomKey} zoomState={zoomState} stream={zoomCamera?.stream} imageKey={cameraZoomKey} imageState={zoomCamera?.imageState} customUrl={zoomCustomUrl} showRawAddress={isElectron} onClose={closeCameraZoom} onRetry={() => retryCamera(zoomPrinter)} onImageStateChange={setCameraImageStates} />
       ) : (
-        <CameraWorkspace printers={displayPrinters} streams={cameraStreams} imageStates={cameraImageStates} cameraConfig={cameraConfig} allowCustomUrls={isElectron} showRawAddress={isElectron} onRetry={retryCamera} onZoom={openCameraZoom} onImageStateChange={setCameraImageStates} />
+        <CameraWorkspace gridRef={cameraGridRef} devices={devices} streams={cameraStreams} imageStates={cameraImageStates} visibleCameras={visibleCameras} cameraConfig={cameraConfig} allowCustomUrls={isElectron} showRawAddress={isElectron} onRetry={retryCamera} onZoom={openCameraZoom} onImageStateChange={setCameraImageStates} />
       )}
     </div>
   );
@@ -1317,7 +1000,12 @@ export default function PrinterWidget({
       onTabChange={changeWorkspaceTab}
       onRefresh={() => onRefreshDevices?.()}
       onToggleTop={toggleAlwaysOnTop}
-      onOpenSettings={() => { if (settingsReady) setSettingsOpen(true); }}
+      onOpenSettings={() => {
+        if (!settingsReady) return;
+        studioStartupRef.current.workspaceChanged();
+        setStartupCameraRevealKey('');
+        setSettingsOpen(true);
+      }}
       onChangeMode={changeViewMode}
       onToggleLock={toggleMousePassthrough}
       onResetSize={resetCurrentWindowSize}
@@ -1351,10 +1039,9 @@ export default function PrinterWidget({
       >
       {cameraOpen ? renderCameraView() : isMini ? (
         <MiniMonitor
-          printers={displayPrinters}
+          devices={devices}
           pageIndex={miniPageIndex}
           onPageCountChange={setMiniPageCount}
-          presentation={{ infoLine: displayInfoLine, progressPalette, safeProgress, statusText }}
           isAlwaysOnTop={isAlwaysOnTop}
           isLocked={isLocked}
           isNativeWindow={Boolean(capabilities.nativeWindow)}
@@ -1362,14 +1049,13 @@ export default function PrinterWidget({
           onReturnFull={() => changeViewMode('full')}
         />
       ) : isCompact ? (
-        <CompactMonitor printers={displayPrinters} summary={summary} presentation={{ amsInfo, infoLine: displayInfoLine, progressPalette, safeProgress, statusText, temperatureText }} renderAction={renderAction} showRawAddress={isElectron} />
+        <CompactMonitor devices={devices} summary={summary} renderAction={renderAction} showRawAddress={isElectron} />
       ) : (
         <DeviceWorkspace
-          printers={displayPrinters}
+          devices={devices}
           summary={summary}
           cloudOverviewCount={cloudOverviewCount}
           renderAction={renderAction}
-          presentation={{ amsInfo, infoLine: displayInfoLine, progressPalette, safeProgress, statusStyle, statusText, temperatureText }}
           showRawAddress={isElectron}
         />
       )}
@@ -1382,6 +1068,7 @@ export default function PrinterWidget({
           printers={displayPrinters}
           baseline={{ isAlwaysOnTop, windowOpacity, startupEnabled, cameraConfig, notificationConfig }}
           capabilities={capabilities}
+          studioCameraSupported={studioCameraSupported}
           testingTargetId={testingTargetId}
           externalFeedback={notificationFeedback || startupFeedback || cameraFeedback}
           onClose={() => setSettingsOpen(false)}

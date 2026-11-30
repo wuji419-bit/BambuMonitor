@@ -1,0 +1,103 @@
+.camera-card__footer .camera-card__name {
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.camera-freshness {
+  display: grid;
+  gap: 3px;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.camera-card__footer .camera-freshness {
+  text-align: end;
+}
+
+.camera-card__footer .camera-freshness > span {
+  margin: 0;
+  font-size: inherit;
+}
+
+.camera-freshness__age {
+  font-variant-numeric: tabular-nums;
+}
+
+.camera-task {
+  --camera-task-track: var(--line);
+  --camera-task-fill: #ff994f;
+  --camera-task-status: var(--text-quiet);
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 5px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--line);
+  font-size: var(--fs-body);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.camera-task[data-tone="active"] { --camera-task-status: var(--amber); }
+.camera-task[data-tone="warning"] { --camera-task-status: var(--amber); --camera-task-fill: #ffd18b; }
+.camera-task[data-tone="critical"] { --camera-task-status: var(--danger); }
+.camera-task[data-tone="complete"] { --camera-task-status: var(--mint); --camera-task-fill: var(--mint); }
+
+.camera-task__readouts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  overflow-wrap: anywhere;
+}
+
+.camera-task__status { color: var(--camera-task-status); font-weight: 600; }
+.camera-task__eta { margin-inline-start: auto; color: var(--text-secondary); text-align: end; }
+
+.camera-task__rail {
+  block-size: 5px;
+  overflow: hidden;
+  background: var(--camera-task-track);
+  mask-image: repeating-linear-gradient(to right, #000 0 calc(10% - 2px), transparent calc(10% - 2px) 10%);
+}
+
+.camera-task__fill { block-size: 100%; background: var(--camera-task-fill); }
+
+@media (forced-colors: active) {
+  .camera-task__rail { forced-color-adjust: none; background: GrayText; }
+  .camera-task__fill { background: Highlight; }
+}
+
+.camera-zoom__body {
+  position: relative;
+}
+
+.camera-zoom__body .camera-freshness {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  padding: 6px 8px;
+  color: var(--text-hi);
+  background: rgba(var(--ink-rgb), .86);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  pointer-events: none;
+}
+
+.camera-zoom__body .camera-freshness b[data-state="error"],
+.camera-zoom__body .camera-freshness b[data-state="stale"] {
+  color: #ffd580;
+}
+
+.camera-media__recovery button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .camera-media .camera-media__image,
+  .camera-zoom__body .camera-media__image {
+    transition: none;
+  }
+}

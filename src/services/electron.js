@@ -277,8 +277,10 @@ export function createElectronRuntime() {
       refresh(payload) {
         return auth.getDeviceList(payload);
       },
-      update() {
-        return unsupported();
+      async update(serialNumber, { ip } = {}) {
+        const updateAddress = getElectronApi()?.devices?.updateAddress;
+        if (!managedAccounts || !updateAddress) return unsupported();
+        return adaptAccountResult(await updateAddress({ serialNumber, ip }));
       },
       scanPrinters() {
         return electronDevices.scanPrinters();
@@ -297,6 +299,7 @@ export function createElectronRuntime() {
         return subscribeToAccountSnapshots((snapshot) => listener?.({
           type: 'devices.snapshot',
           devices: Array.isArray(snapshot?.devices) ? snapshot.devices.map((device) => ({ ...device })) : [],
+          ...(Array.isArray(snapshot?.reconnectSerials) ? { reconnectSerials: snapshot.reconnectSerials } : {}),
           syncedAt: Date.now(),
         }));
       },

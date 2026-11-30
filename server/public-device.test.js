@@ -20,6 +20,42 @@ test('projects aggregate account labels while removing nested source credentials
   assert.equal(JSON.stringify(projectPublicDeviceEvent({ type: 'devices.snapshot', devices: [device] })).includes('private-user'), false);
 });
 
+test('public events preserve retired nested job provenance and leave it absent on legacy snapshots', () => {
+  const legacy = {
+    dev_id: 'LEGACY',
+    name: 'Workshop printer',
+    connectionState: 'online',
+    jobStatus: 'printing',
+    progress: 32,
+    telemetry: { jobStatus: 'printing', progress: 32 },
+  };
+  const retired = {
+    ...legacy,
+    dev_id: 'RETIRED',
+    lastJobStatus: 'printing',
+    jobStatusSource: null,
+    telemetry: {
+      ...legacy.telemetry,
+      lastJobStatus: 'printing',
+      jobStatusSource: null,
+      accessCode: 'fixture-access-code',
+    },
+  };
+  const snapshot = projectPublicDeviceEvent({ type: 'devices.snapshot', devices: [legacy, retired] });
+  const update = projectPublicDeviceEvent({ type: 'device.updated', device: retired });
+  const [oldDevice, retiredDevice] = snapshot.devices;
+  assert.equal(Object.hasOwn(oldDevice, 'jobStatusSource'), false);
+  assert.equal(Object.hasOwn(oldDevice.telemetry, 'jobStatusSource'), false);
+  assert.equal(retiredDevice.jobStatusSource, null);
+  assert.deepEqual(retiredDevice.telemetry, {
+    jobStatus: 'printing',
+    lastJobStatus: 'printing',
+    jobStatusSource: null,
+    progress: 32,
+  });
+  assert.deepEqual(update.device, retiredDevice);
+});
+
 test('fails closed for unknown public fields and credential-bearing presentation strings', () => {
   const device = projectPublicDevice({
     dev_id: 'SERIAL_A',

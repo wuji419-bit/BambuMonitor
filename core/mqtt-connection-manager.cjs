@@ -1,8 +1,11 @@
 const crypto = require('node:crypto');
+const { getGcodeJobStatus, getPrintReport } = require('./print-report.js');
 
 const MQTT_CONNECT_TIMEOUT_MS = 15000;
 const MQTT_RECONNECT_PERIOD_MS = 5000;
 const MQTT_RECONNECT_GRACE_MS = 45000;
+const SNAPSHOT_FIRST_RETRY_MS = 15000;
+const SNAPSHOT_SILENCE_MS = 5 * 60000;
 const PUSH_ALL_PAYLOAD = JSON.stringify({
   pushing: {
     sequence_id: '0',
@@ -65,6 +68,16 @@ function createPublicError(prefix) {
   return new Error(prefix);
 }
 
+function subscriptionGranted(topic, grants, packet) {
+  const isGrantedQos = (qos) => qos === 0 || qos === 1 || qos === 2;
+  if (packet?.granted?.some((qos) => !isGrantedQos(qos))) return false;
+  // Some adapters only return an error argument. mqtt.js can also return []
+  // for an existing subscription, with no SUBACK packet.
+  if (!grants?.length) return true;
+  return grants.some((grant) => (grant?.topic === topic || grant?.topic === undefined)
+    && isGrantedQos(grant?.qos));
+}
+
 function createMqttConnectionManager({
   connectImpl,
   buildConnectionOptions,
@@ -109,7 +122,7 @@ function createMqttConnectionManager({
 
   const clearEntryTimer = (entry, property) => {
     const timer = entry[property];
-    if (!timer) return;
+    if (timer == null) return;
     timers.clearTimeout(timer);
     entry[property] = null;
   };
@@ -117,6 +130,13 @@ function createMqttConnectionManager({
   const clearEntryTimers = (entry) => {
     clearEntryTimer(entry, 'connectTimer');
     clearEntryTimer(entry, 'disconnectTimer');
+  };
+
+  const invalidateSubscription = (entry) => {
+    entry.connected = false;
+    entry.subscriptionId = null;
+    entry.earlyReports.clear();
+    clearEntryTimer(entry, 'snapshotTimer');
   };
 
   const closeClient = (entry) => {
@@ -155,9 +175,8 @@ function createMqttConnectionManager({
   const closeEntry = (entry, reason = 'MQTT connection cancelled') => {
     if (!entry) return;
     entry.intentional = true;
-    entry.connected = false;
     entry.reconnecting = false;
-    entry.subscriptionAttempt = null;
+    invalidateSubscription(entry);
     clearEntryTimers(entry);
     if (entries.get(entry.serialNumber) === entry) {
       entries.delete(entry.serialNumber);
@@ -170,9 +189,8 @@ function createMqttConnectionManager({
   const failInitialConnection = (entry, error) => {
     if (entry.readySettled || !isCurrent(entry)) return;
     entry.intentional = true;
-    entry.connected = false;
     entry.reconnecting = false;
-    entry.subscriptionAttempt = null;
+    invalidateSubscription(entry);
     clearEntryTimers(entry);
     entries.delete(entry.serialNumber);
     entry.readySettled = true;
@@ -189,63 +207,85 @@ function createMqttConnectionManager({
   };
 
   const scheduleDisconnectGrace = (entry) => {
-    if (entry.disconnectTimer || !isCurrent(entry)) return;
-    entry.disconnectTimer = timers.setTimeout(() => {
+    if (entry.disconnectTimer != null || !isCurrent(entry)) return;
+    const timer = timers.setTimeout(() => {
+      if (entry.disconnectTimer !== timer) return;
       entry.disconnectTimer = null;
       if (!isCurrent(entry) || entry.connected) return;
       emitEvent('disconnected', { serialNumber: entry.serialNumber }, entry);
     }, reconnectGraceMs);
-    if (typeof entry.disconnectTimer?.unref === 'function') {
-      entry.disconnectTimer.unref();
-    }
+    entry.disconnectTimer = timer;
+    timer?.unref?.();
   };
 
   const markReconnecting = (entry) => {
     if (!isCurrent(entry)) return;
-    entry.connected = false;
+    invalidateSubscription(entry);
     entry.reconnecting = true;
-    entry.subscriptionAttempt = null;
     emitEvent('reconnecting', { serialNumber: entry.serialNumber }, entry);
     scheduleDisconnectGrace(entry);
   };
 
+  const requestSnapshot = (entry) => {
+    if (!isCurrent(entry) || !entry.connected) return;
+    try {
+      entry.client.publish(`device/${entry.serialNumber}/request`, PUSH_ALL_PAYLOAD, { qos: 1 });
+    } catch {
+      log('warn', 'mqtt-pushall-failed', entry);
+    }
+  };
+
+  const scheduleSnapshot = (entry, delay) => {
+    clearEntryTimer(entry, 'snapshotTimer');
+    const timer = timers.setTimeout(() => {
+      if (entry.snapshotTimer !== timer || !isCurrent(entry) || !entry.connected) return;
+      entry.snapshotTimer = null;
+      scheduleSnapshot(entry, Math.min(2 * delay, SNAPSHOT_SILENCE_MS));
+      requestSnapshot(entry);
+    }, delay);
+    entry.snapshotTimer = timer;
+    timer?.unref?.();
+  };
+
   const subscribeAndRequestTelemetry = (entry) => {
-    const reportTopic = `device/${entry.serialNumber}/report`;
-    const subscriptionAttempt = Symbol(entry.serialNumber);
-    entry.subscriptionAttempt = subscriptionAttempt;
+    const subscriptionId = Symbol(entry.serialNumber);
+    entry.subscriptionId = subscriptionId;
+    const isPending = () => entry.subscriptionId === subscriptionId && !entry.connected;
 
     const failSubscription = () => {
-      if (!isCurrent(entry) || entry.subscriptionAttempt !== subscriptionAttempt) return;
-      entry.subscriptionAttempt = null;
-      entry.connected = false;
-      entry.reconnecting = true;
+      if (!isPending()) return;
       if (!entry.readySettled) {
         failInitialConnection(entry, createPublicError('MQTT subscription failed'));
       } else {
+        invalidateSubscription(entry);
+        entry.reconnecting = true;
         log('warn', 'mqtt-subscribe-failed', entry);
         scheduleDisconnectGrace(entry);
       }
     };
 
     try {
-      entry.client.subscribe(reportTopic, (error) => {
-        if (!isCurrent(entry) || entry.subscriptionAttempt !== subscriptionAttempt) return;
-        if (error) {
+      entry.client.subscribe(entry.reportTopic, (error, grants, packet) => {
+        if (!isPending()) return;
+        if (error || !subscriptionGranted(entry.reportTopic, grants, packet)) {
           failSubscription();
           return;
         }
 
-        entry.subscriptionAttempt = null;
-        try {
-          entry.client.publish(`device/${entry.serialNumber}/request`, PUSH_ALL_PAYLOAD);
-        } catch {
-          log('warn', 'mqtt-pushall-failed', entry);
-        }
         entry.connected = true;
         entry.reconnecting = false;
+        entry.hasTaskState = entry.earlyReports.has('task');
+        const earlyReports = Array.from(entry.earlyReports.values());
+        entry.earlyReports.clear();
         clearEntryTimer(entry, 'disconnectTimer');
-        emitEvent('connected', { serialNumber: entry.serialNumber }, entry);
+        scheduleSnapshot(entry, entry.hasTaskState ? SNAPSHOT_SILENCE_MS : SNAPSHOT_FIRST_RETRY_MS);
         resolveInitialConnection(entry);
+        emitEvent('connected', { serialNumber: entry.serialNumber }, entry);
+        for (const payload of earlyReports) {
+          if (entry.subscriptionId !== subscriptionId) return;
+          emitEvent('message', { serialNumber: entry.serialNumber, payload }, entry);
+        }
+        if (entry.subscriptionId === subscriptionId) requestSnapshot(entry);
       });
     } catch {
       failSubscription();
@@ -256,18 +296,33 @@ function createMqttConnectionManager({
     const clientListeners = {
       connect: () => {
         if (!isCurrent(entry)) return;
-        entry.connected = false;
+        invalidateSubscription(entry);
         if (entry.readySettled) entry.reconnecting = true;
         subscribeAndRequestTelemetry(entry);
       },
-      message: (_topic, message) => {
-        if (!isCurrent(entry)) return;
+      message: (topic, message) => {
+        if (!isCurrent(entry) || !entry.subscriptionId) return;
+        if (topic !== entry.reportTopic) return;
+        let payload;
         try {
-          const payload = JSON.parse(message.toString());
-          emitEvent('message', { serialNumber: entry.serialNumber, payload }, entry);
+          payload = JSON.parse(message.toString());
         } catch {
-          // Ignore malformed telemetry packets.
+          return;
         }
+        const report = getPrintReport(payload);
+        if (!report) return;
+        const hasTaskState = getGcodeJobStatus(report.gcode_state) !== null;
+        if (!entry.connected) {
+          // PUBLISH can precede SUBACK. Keep the latest task and delta in wire
+          // order. A busy printer cannot grow the buffer or evict the task.
+          const kind = hasTaskState ? 'task' : 'delta';
+          entry.earlyReports.delete(kind);
+          entry.earlyReports.set(kind, payload);
+          return;
+        }
+        if (hasTaskState) entry.hasTaskState = true;
+        if (entry.hasTaskState) scheduleSnapshot(entry, SNAPSHOT_SILENCE_MS);
+        emitEvent('message', { serialNumber: entry.serialNumber, payload }, entry);
       },
       reconnect: () => markReconnecting(entry),
       offline: () => markReconnecting(entry),
@@ -306,7 +361,9 @@ function createMqttConnectionManager({
       rejectUnauthorized: config.options?.rejectUnauthorized,
       connectTimeout: connectTimeoutMs,
       reconnectPeriod: MQTT_RECONNECT_PERIOD_MS,
-      resubscribe: true,
+      // Our connect handler subscribes on every CONNACK and owns its SUBACK.
+      // An automatic resubscribe could hide a refusal behind an empty grants list.
+      resubscribe: false,
     };
     const fingerprint = createFingerprint(config, mqttOptions);
     const existing = entries.get(serialNumber);
@@ -342,15 +399,19 @@ function createMqttConnectionManager({
       connected: false,
       connectTimer: null,
       disconnectTimer: null,
+      earlyReports: new Map(),
       fingerprint,
+      hasTaskState: false,
       intentional: false,
       reconnecting: false,
       readyPromise,
       readySettled: false,
       rejectReady,
+      reportTopic: `device/${serialNumber}/report`,
       resolveReady,
       serialNumber,
-      subscriptionAttempt: null,
+      snapshotTimer: null,
+      subscriptionId: null,
     };
 
     entries.set(serialNumber, entry);

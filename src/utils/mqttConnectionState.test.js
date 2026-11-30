@@ -104,3 +104,24 @@ test('treats connecting and live statuses as reusable connection attempts', () =
   assert.equal(isReusableMqttConnectionStatus('disconnected'), false);
   assert.equal(isReusableMqttConnectionStatus('error'), false);
 });
+
+test('connection events recover an explicit cloud task from older snapshots on the actual LAN route', () => {
+  const previous = {
+    status: 'connecting', jobStatus: 'cloud_overview', print_status: 'RUNNING',
+    connectionMode: 'local', statusSource: 'cloud', progress: null,
+  };
+  for (const update of [applyMqttReconnectingState, applyMqttDisconnectedState, applyMqttConnectedState]) {
+    const next = update(previous);
+    assert.equal(next.jobStatus, 'printing');
+    assert.equal(next.status, 'printing');
+    assert.equal(next.jobStatusSource, 'cloud');
+    assert.equal(next.statusSource, 'local');
+    assert.equal(next.progress, null);
+  }
+});
+
+test('a legacy last known job survives a reconnect when the inventory carries no task', () => {
+  const next = applyMqttConnectedState({ status: 'disconnected', lastJobStatus: 'paused', progress: 25 });
+  assert.equal(next.jobStatus, 'paused');
+  assert.equal(next.progress, 25);
+});

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   Camera,
   Lock,
+  Maximize2,
   Minimize2,
   MoreHorizontal,
   Pin,
@@ -13,6 +14,14 @@ import {
   Settings,
 } from 'lucide-react';
 import './monitor.css';
+import './live-activity.css';
+import appManifest from '../../../package.json';
+
+const WINDOW_MODES = [
+  { value: 'full', label: '总览', menuLabel: '返回完整模式', icon: <Maximize2 size={14} aria-hidden="true" /> },
+  { value: 'compact', label: '紧凑', menuLabel: '紧凑模式', icon: <Rows3 size={14} aria-hidden="true" /> },
+  { value: 'mini', label: 'Mini', menuLabel: '超迷你模式', icon: <Minimize2 size={14} aria-hidden="true" /> },
+];
 
 export default function MonitorShell({
   mode,
@@ -93,10 +102,10 @@ export default function MonitorShell({
   };
 
   const menuItems = [
-    ...(capabilities.nativeWindow ? [
-      { label: '紧凑模式', icon: <Rows3 size={14} aria-hidden="true" />, action: () => onChangeMode('compact') },
-      { label: '超迷你模式', icon: <Minimize2 size={14} aria-hidden="true" />, action: () => onChangeMode('mini') },
-    ] : []),
+    ...(capabilities.nativeWindow ? WINDOW_MODES.filter(({ value }) => value !== mode)
+      .map(({ value, menuLabel, icon }) => ({
+        label: menuLabel, icon, action: () => onChangeMode(value),
+      })) : []),
     ...(capabilities.mousePassthrough ? [
       { label: isLocked ? '解除穿透' : '锁定穿透', icon: <Lock size={14} aria-hidden="true" />, action: onToggleLock },
     ] : []),
@@ -106,6 +115,8 @@ export default function MonitorShell({
       { label: '退出', icon: <Power size={14} aria-hidden="true" />, action: onQuit, danger: true },
     ] : []),
   ];
+  const version = `v${appManifest.version}`;
+  const identity = mode === 'compact' ? `${version} · ${identityCopy}` : identityCopy;
 
   return (
     <main
@@ -115,12 +126,25 @@ export default function MonitorShell({
       {mode !== 'mini' ? <header className="monitor-appbar">
         <div className="monitor-drag-region" data-testid="monitor-drag-region">
           <div className="monitor-identity">
-            <strong>BambuMonitor</strong>
-            <span title={identityCopy}>{identityCopy}</span>
+            <strong>{mode === 'compact' ? 'BambuMonitor' : `BambuMonitor ${version}`}</strong>
+            <span title={identity}>{identity}</span>
           </div>
         </div>
 
-        <div className="monitor-actions" aria-label="窗口操作">
+        <div className="monitor-actions" role="group" aria-label="窗口操作">
+          {capabilities.nativeWindow ? (
+            <div className="monitor-modes" role="group" aria-label="窗口模式">
+              {WINDOW_MODES.map(({ value, label, menuLabel }) => (
+                <button key={value} type="button" title={menuLabel} aria-pressed={mode === value}
+                  onClick={() => {
+                    if (mode !== value) onChangeMode(value);
+                    else if (activeTab === 'cameras') onTabChange('devices');
+                  }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <button type="button" aria-label="同步设备" title="同步设备" onClick={onRefresh}>
             <RefreshCw size={15} aria-hidden="true" />
           </button>

@@ -3,6 +3,36 @@ import assert from 'node:assert/strict';
 
 import { createWebRuntime } from './web.js';
 
+test('NAS login aborts stalled requests with a safe timeout result', async () => {
+  let requestSignal;
+  const runtime = createWebRuntime({
+    requestTimeoutMs: 10,
+    fetchImpl: async (_url, options) => {
+      requestSignal = options.signal;
+      return new Promise(() => {});
+    },
+  });
+  const result = await Promise.race([
+    runtime.auth.cloudLogin({ password: 'test-only' }),
+    new Promise((resolve) => setTimeout(() => resolve({ unbounded: true }), 100)),
+  ]);
+  assert.equal(result.success, false, 'NAS requests need a bounded deadline');
+  assert.equal(result.code, 'REQUEST_TIMEOUT');
+  assert.equal(requestSignal.aborted, true);
+});
+
+test('NAS request deadline also covers reading the JSON body', async () => {
+  const runtime = createWebRuntime({
+    requestTimeoutMs: 10,
+    fetchImpl: async () => ({ status: 200, ok: true, json: () => new Promise(() => {}) }),
+  });
+  const result = await Promise.race([
+    runtime.auth.cloudLogin({ password: 'test-only' }),
+    new Promise((resolve) => setTimeout(() => resolve({ unbounded: true }), 100)),
+  ]);
+  assert.equal(result.code, 'REQUEST_TIMEOUT');
+});
+
 function jsonResponse(body, status = 200) {
   return {
     ok: status >= 200 && status < 300,

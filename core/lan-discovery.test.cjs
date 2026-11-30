@@ -61,6 +61,7 @@ class FakeSocket extends EventEmitter {
     this.pendingBindCallbacks = [];
     this.sendCalls = [];
     this.broadcastValues = [];
+    this.memberships = [];
     this.closeCount = 0;
     this.sendError = null;
   }
@@ -85,6 +86,10 @@ class FakeSocket extends EventEmitter {
     this.broadcastValues.push(value);
   }
 
+  addMembership(group, address) {
+    this.memberships.push([group, address]);
+  }
+
   send(...args) {
     if (this.sendError) throw this.sendError;
     this.sendCalls.push(args);
@@ -95,16 +100,18 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function createDgramHarness({ deferSearchBind = false } = {}) {
+function createDgramHarness({ deferSearchBind = false, deferNotifyBind = false } = {}) {
   const listenSocket = new FakeSocket('listen');
   const searchSocket = new FakeSocket('search', {
     deferBindCallbacks: deferSearchBind,
   });
+  const notifySocket = new FakeSocket('notify', { deferBindCallbacks: deferNotifyBind });
   const createCalls = [];
-  const sockets = [listenSocket, searchSocket];
+  const sockets = [listenSocket, searchSocket, notifySocket];
   return {
     listenSocket,
     searchSocket,
+    notifySocket,
     createCalls,
     dgramImpl: {
       createSocket(options) {
@@ -215,6 +222,7 @@ test('scan sends four rounds, deduplicates by serial then IP, and closes both so
   const logEntries = [];
   const scanPromise = scanBambuPrinters({
     dgramImpl: harness.dgramImpl,
+    networkInterfaces: () => ({}),
     durationMs: 6000,
     timers: timers.api,
     logger: { info: (entry) => logEntries.push(entry) },
@@ -289,6 +297,7 @@ test('scan closes both sockets and rejects when aborted', async () => {
   const controller = new AbortController();
   const scanPromise = scanBambuPrinters({
     dgramImpl: harness.dgramImpl,
+    networkInterfaces: () => ({}),
     durationMs: 6000,
     timers: timers.api,
     signal: controller.signal,
@@ -362,6 +371,7 @@ test('abort before the asynchronous search bind callback cannot send or leak soc
   const controller = new AbortController();
   const scanPromise = scanBambuPrinters({
     dgramImpl: harness.dgramImpl,
+    networkInterfaces: () => ({}),
     durationMs: 6000,
     timers: timers.api,
     signal: controller.signal,
@@ -385,6 +395,7 @@ test('socket error before the asynchronous search bind callback cannot send or l
   const socketError = new Error('listen failed before search bind');
   const scanPromise = scanBambuPrinters({
     dgramImpl: harness.dgramImpl,
+    networkInterfaces: () => ({}),
     durationMs: 6000,
     timers: timers.api,
   });
@@ -406,6 +417,7 @@ test('scan closes both sockets and rejects socket errors', async () => {
   const harness = createDgramHarness();
   const scanPromise = scanBambuPrinters({
     dgramImpl: harness.dgramImpl,
+    networkInterfaces: () => ({}),
     durationMs: 6000,
     timers: timers.api,
   });
@@ -426,6 +438,7 @@ test('scan closes both sockets when sending a search packet fails', async () => 
   await assert.rejects(
     scanBambuPrinters({
       dgramImpl: harness.dgramImpl,
+      networkInterfaces: () => ({}),
       durationMs: 6000,
       timers: timers.api,
     }),
@@ -458,6 +471,7 @@ test('scan leaves process globals untouched', { concurrency: false }, async () =
   try {
     const scanPromise = scanBambuPrinters({
       dgramImpl: harness.dgramImpl,
+      networkInterfaces: () => ({}),
       durationMs: 1,
       timers: timers.api,
     });
@@ -480,4 +494,98 @@ test('scan leaves process globals untouched', { concurrency: false }, async () =
       delete globalThis.searchSocket;
     }
   }
+});
+
+const notifyPacket = packet([
+  'NOTIFY * HTTP/1.1',
+  'NT: urn:bambulab-com:device:3dprinter:1',
+  'USN: uuid:SERIAL-NOTIFY::urn:bambulab-com:device:3dprinter:1',
+]);
+
+const networkInterfaces = () => ({
+  Ethernet: [
+    { family: 'IPv4', address: '192.0.2.10', internal: false },
+    { family: 'IPv6', address: '2001:db8::1', internal: false },
+  ],
+  Other: [
+    { family: 'IPv4', address: '192.0.2.10', internal: false },
+    { family: 'IPv4', address: '198.51.100.10', internal: false },
+  ],
+  Loopback: [{ family: 'IPv4', address: '127.0.0.1', internal: true }],
+});
+
+test('scan receives multicast NOTIFY on UDP 1990 without dropping the UDP 2021 path', async () => {
+  const timers = createManualTimers();
+  const { dgramImpl, listenSocket, notifySocket } = createDgramHarness();
+  const scan = scanBambuPrinters({
+    dgramImpl,
+    networkInterfaces,
+    preserveAddressCandidates: true,
+    timers: timers.api,
+  });
+
+  assert.equal(notifySocket.bindCalls[0]?.[0], 1990);
+  assert.deepEqual(notifySocket.memberships, [
+    ['239.255.255.250', '192.0.2.10'],
+    ['239.255.255.250', '198.51.100.10'],
+  ]);
+  listenSocket.emit('message', notifyPacket, { address: '192.0.2.20' });
+  notifySocket.emit('message', notifyPacket, { address: '192.0.2.21' });
+  notifySocket.emit('message', notifyPacket, { address: '192.0.2.21' });
+
+  timers.advanceTo(6000);
+  assert.deepEqual((await scan).map(({ serial, ip }) => [serial, ip]), [
+    ['SERIAL-NOTIFY', '192.0.2.20'],
+    ['SERIAL-NOTIFY', '192.0.2.21'],
+  ]);
+  assert.equal(notifySocket.closeCount, 1);
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test('failure to join one interface still lets the UDP 1990 listener join another', async () => {
+  const timers = createManualTimers();
+  const { dgramImpl, notifySocket } = createDgramHarness();
+  notifySocket.addMembership = (group, address) => {
+    if (address === '192.0.2.10') throw new Error('interface disconnected');
+    notifySocket.memberships.push([group, address]);
+  };
+  const scan = scanBambuPrinters({ dgramImpl, networkInterfaces, timers: timers.api });
+
+  assert.deepEqual(notifySocket.memberships, [['239.255.255.250', '198.51.100.10']]);
+  timers.advanceTo(6000);
+  assert.deepEqual(await scan, []);
+});
+
+test('supplementary discovery bind failure preserves the original scan', async () => {
+  const timers = createManualTimers();
+  const { dgramImpl, listenSocket, notifySocket } = createDgramHarness({ deferNotifyBind: true });
+  const scan = scanBambuPrinters({ dgramImpl, networkInterfaces, timers: timers.api });
+
+  notifySocket.emit('error', new Error('UDP 1990 is unavailable'));
+  assert.equal(notifySocket.closeCount, 1);
+  listenSocket.emit('message', notifyPacket, { address: '192.0.2.20' });
+
+  timers.advanceTo(6000);
+  assert.equal((await scan)[0].ip, '192.0.2.20');
+  assert.equal(notifySocket.closeCount, 1);
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test('abort before the supplementary bind callback closes it without joining or leaving timers', async () => {
+  const timers = createManualTimers();
+  const { dgramImpl, notifySocket } = createDgramHarness({ deferNotifyBind: true });
+  const controller = new AbortController();
+  const scan = scanBambuPrinters({
+    dgramImpl,
+    networkInterfaces,
+    signal: controller.signal,
+    timers: timers.api,
+  });
+
+  controller.abort();
+  await assert.rejects(scan, { name: 'AbortError' });
+  notifySocket.flushBindCallbacks();
+  assert.deepEqual(notifySocket.memberships, []);
+  assert.equal(notifySocket.closeCount, 1);
+  assert.equal(timers.pendingCount(), 0);
 });

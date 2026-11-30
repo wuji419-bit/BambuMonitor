@@ -1,53 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Pin, PinOff } from 'lucide-react';
 import { createMiniPage } from '../../utils/miniLayout';
-import { getPrinterJobStatus } from '../../utils/printerPresentation';
 import { miniSurfaceDragStyle, noDragRegionStyle } from '../../utils/windowDragRegions';
-
-function MiniDevice({ printer, presentation }) {
-  const { infoLine, progressPalette, safeProgress, statusText } = presentation;
-  const rawProgress = printer?.progress;
-  const progressKnown = rawProgress !== null
-    && rawProgress !== ''
-    && Number.isFinite(Number(rawProgress));
-  const progress = progressKnown ? safeProgress(rawProgress) : 0;
-  const resolvedStatus = getPrinterJobStatus(printer);
-  const palette = progressPalette(resolvedStatus || 'idle');
-  const meta = infoLine(printer);
-  const progressCopy = progressKnown
-    ? `${progress}%${printer.timeLeft && printer.timeLeft !== '--' ? ` · ${printer.timeLeft}` : ''}`
-    : `${statusText(printer)} · 进度未知`;
-  const progressProps = progressKnown
-    ? { 'aria-valuenow': progress }
-    : { 'aria-valuetext': `${statusText(printer)}，进度未知` };
-
-  return <article className="mini-device">
-    <div className="mini-primary">
-      <strong title={printer.name || '未命名设备'}>{printer.name || '未命名设备'}</strong>
-      <span title={progressCopy}>{progressCopy}</span>
-    </div>
-    <div className="mini-status" title={`${statusText(printer)} · ${meta.left}`}>
-      {statusText(printer)} · {meta.left}
-    </div>
-    <div
-      className="mini-progress"
-      role="progressbar"
-      aria-label={`${printer.name || '设备'}打印进度`}
-      aria-valuemin="0"
-      aria-valuemax="100"
-      {...progressProps}
-      style={{ '--progress': `${progress}%`, '--progress-fill': palette.fill }}
-    >
-      <span />
-    </div>
-  </article>;
-}
+import DeviceActivity, { DeviceConnection, DeviceLastReport, DeviceName } from './DeviceActivity';
 
 export default function MiniMonitor({
-  printers,
+  devices,
   pageIndex,
   onPageCountChange,
-  presentation,
   isAlwaysOnTop,
   isLocked,
   isNativeWindow,
@@ -60,9 +20,7 @@ export default function MiniMonitor({
   useEffect(() => {
     const node = stripRef.current;
     if (!node) return undefined;
-    const update = (width) => setStripWidth((current) => (
-      Math.abs(current - width) >= 1 ? width : current
-    ));
+    const update = (width) => setStripWidth(Math.floor(width));
     update(node.getBoundingClientRect().width);
     if (typeof ResizeObserver !== 'function') return undefined;
     const observer = new ResizeObserver(([entry]) => update(entry.contentRect.width));
@@ -71,8 +29,8 @@ export default function MiniMonitor({
   }, []);
 
   const page = useMemo(
-    () => createMiniPage(printers, stripWidth, pageIndex),
-    [pageIndex, printers, stripWidth],
+    () => createMiniPage(devices, stripWidth, pageIndex),
+    [pageIndex, devices, stripWidth],
   );
 
   useEffect(() => {
@@ -82,19 +40,27 @@ export default function MiniMonitor({
   return <section
     className="mini-monitor"
     aria-label="超迷你监控"
+    data-native={isNativeWindow}
     style={miniSurfaceDragStyle({ isLocked, isNativeWindow })}
   >
-    <div className="mini-device-strip" ref={stripRef}>
-      {page.devices.length > 0 ? page.devices.map((printer) => (
-        <MiniDevice
-          key={printer.serialNumber || printer.dev_id || printer.id || printer.name}
-          printer={printer}
-          presentation={presentation}
-        />
+    <div className="mini-device-strip" ref={stripRef} style={{ '--mini-capacity': page.capacity }}>
+      {page.devices.length > 0 ? page.devices.map(({ activity }, index) => (
+        <article className="mini-device" key={activity.key || index} data-tone={activity.tone}
+          data-connection={activity.connection} aria-label={activity.displayName}>
+          <div className="mini-primary">
+            <DeviceName name={activity.name} abbreviation={activity.abbreviation} />
+            <DeviceConnection activity={activity} />
+          </div>
+          <div className="mini-status">
+            <DeviceActivity activity={activity} mode="mini" pageScope={`${page.capacity}-${page.pageIndex}-${stripWidth}`} />
+            {activity.clockUncertain || activity.archived || (activity.needsAttention && activity.connection !== 'online')
+              ? <DeviceLastReport activity={activity} /> : null}
+          </div>
+        </article>
       )) : <div className="mini-empty">暂无设备</div>}
     </div>
     <div className="mini-actions" style={noDragRegionStyle()}>
-      <button
+      {isNativeWindow ? <button
         type="button"
         aria-label={isAlwaysOnTop ? '取消置顶' : '窗口置顶'}
         title={isAlwaysOnTop ? '取消置顶' : '窗口置顶'}
@@ -102,7 +68,7 @@ export default function MiniMonitor({
         onClick={onToggleTop}
       >
         {isAlwaysOnTop ? <PinOff size={14} /> : <Pin size={14} />}
-      </button>
+      </button> : null}
       <button type="button" aria-label="返回完整模式" title="返回完整模式" onClick={onReturnFull}>
         <Maximize2 size={14} />
       </button>

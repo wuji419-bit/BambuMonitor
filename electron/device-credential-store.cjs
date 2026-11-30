@@ -21,6 +21,10 @@ function normalizeRecord(value = {}) {
   const ip = text(value.ip);
   const accessCode = text(value.accessCode);
   if (ip) record.ip = ip;
+  if (Array.isArray(value.retiredIps)) {
+    const retiredIps = [...new Set(value.retiredIps.map(text).filter((address) => address && address !== ip))];
+    if (retiredIps.length) record.retiredIps = retiredIps;
+  }
   if (accessCode) record.accessCode = accessCode;
   return record;
 }

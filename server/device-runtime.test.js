@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createDeviceRuntime } from './device-runtime.js';
+import { projectPublicDeviceEvent } from './public-device.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -156,6 +157,275 @@ test('publishes every cloud device in cloud order before LAN discovery completes
 
   scan.resolve([]);
   await started;
+});
+
+test('NAS publishes explicit inventory tasks through LAN discovery without inventing a job or percent', async () => {
+  const harness = createHarness({
+    cloudResults: [{ success: true, devices: [
+      cloudDevice('A', { printStatus: 'RUNNING' }),
+      { dev_id: 'B', online: false, print_status: 'PAUSE' },
+      cloudDevice('C', { printStatus: 'NOT_PRINTING' }),
+      cloudDevice('D'),
+    ] }],
+    scanResults: [[{ serial: 'A', ip: '192.0.2.7' }]],
+  });
+  const events = [];
+  harness.runtime.subscribe((event) => events.push(event));
+  await harness.runtime.start({ accessToken: 'fixture-token' });
+  const [local, offline, unknown, empty] = harness.runtime.snapshot().devices;
+  assert.deepEqual(harness.connectCalls.filter((call) => call.serialNumber === 'A').map((call) => call.mode), ['cloud', 'local']);
+  assert.equal(local.connectionMode, 'local');
+  assert.equal(local.jobStatus, 'printing');
+  assert.equal(offline.jobStatus, 'paused');
+  for (const device of [unknown, empty]) {
+    assert.equal(device.jobStatus, '');
+    assert.notEqual(device.status, 'idle');
+  }
+  assert.ok([local, offline, unknown, empty].every((device) => device.progress === null));
+  assert.doesNotMatch(JSON.stringify(events), /fixture-token|code-A|192\.0\.2\.7/);
+});
+
+test('NAS accepts a cloud task after temperature-only MQTT, then preserves a reported task across refresh and reconnect', async () => {
+  const inventory = (printStatus) => ({ success: true, devices: [cloudDevice('A', { printStatus })] });
+  const harness = createHarness({ cloudResults: [inventory('IDLE'), inventory('RUNNING'), inventory('SUCCESS')] });
+  await harness.runtime.start({ accessToken: 'fixture' });
+  harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: { nozzle_temper: 216 } } });
+  await harness.runtime.refresh({ skipLan: true });
+  const running = harness.runtime.getDevice('A');
+  assert.equal(running.jobStatus, 'printing');
+  assert.equal(running.progress, null);
+  assert.equal(running.temperature.nozzle, 216);
+  harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: { gcode_state: 'PAUSE', mc_percent: 37 } } });
+  await harness.runtime.refresh({ skipLan: true });
+  for (const type of ['reconnecting', 'disconnected', 'connected']) {
+    harness.mqtt.emit(type, { serialNumber: 'A' });
+    const latest = harness.runtime.getDevice('A');
+    assert.equal(latest.jobStatus, 'paused');
+    assert.equal(latest.progress, 37);
+  }
+  assert.equal(harness.connectCalls.length, 1);
+});
+
+test('a shared NAS printer uses an explicit status from a bound source only while that account owns it', async () => {
+  const harness = createHarness({
+    cloudResults: [
+      { success: true, devices: [cloudDevice('DUP')] },
+      { success: true, devices: [cloudDevice('DUP', { print_status: 'RUNNING' })] },
+    ],
+  });
+  await harness.runtime.start({ accounts: [
+    { accountId: 'first', accessToken: 'fixture-a' },
+    { accountId: 'second', accessToken: 'fixture-b' },
+  ] });
+  assert.equal(harness.runtime.getDevice('DUP').jobStatus, 'printing');
+  harness.runtime.removeAccount('second');
+  const onlyFirst = harness.runtime.getDevice('DUP');
+  assert.deepEqual(onlyFirst.accountIds, ['first']);
+  assert.equal(onlyFirst.jobStatus, '');
+  assert.equal(onlyFirst.progress, null);
+  assert.equal(harness.connectCalls.length, 1);
+});
+
+test('after reconnect, a new cloud job supersedes the last finished MQTT job until the next MQTT job report', async () => {
+  const inventory = (printStatus) => ({ success: true, devices: [cloudDevice('A', { printStatus })] });
+  const harness = createHarness({ cloudResults: [inventory('IDLE'), inventory('RUNNING'), inventory('SUCCESS')] });
+  await harness.runtime.start({ accessToken: 'fixture' });
+  const report = (data) => harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: data } });
+  report({ gcode_state: 'FINISH', mc_percent: 100, gcode_file: 'old.3mf', layer_num: 20, total_layer_num: 20 });
+  for (const type of ['reconnecting', 'disconnected', 'connected']) {
+    harness.mqtt.emit(type, { serialNumber: 'A' });
+    assert.equal(harness.runtime.getDevice('A').jobStatus, 'finished');
+  }
+  report({ nozzle_temper: 213 });
+  await harness.runtime.refresh({ skipLan: true });
+  const running = harness.runtime.getDevice('A');
+  assert.equal(running.jobStatus, 'printing');
+  assert.equal(running.progress, null);
+  assert.equal(running.filename, '');
+  assert.equal(running.layer, '');
+  assert.equal(running.temperature.nozzle, 213);
+  report({ gcode_state: 'PAUSE', mc_percent: 0 });
+  await harness.runtime.refresh({ skipLan: true });
+  assert.equal(harness.runtime.getDevice('A').jobStatus, 'paused');
+  assert.equal(harness.runtime.getDevice('A').progress, 0);
+});
+
+test('NAS public snapshots and updates distinguish a retired MQTT job from fresh cloud and MQTT reports', async (t) => {
+  const name = 'Workshop printer';
+  const inventory = (printStatus) => ({
+    success: true,
+    devices: [cloudDevice('A', { name, printStatus }), cloudDevice('B', { name })],
+  });
+  const { runtime, mqtt } = createHarness({ cloudResults: [inventory('IDLE'), inventory('PAUSE')] });
+  t.after(() => runtime.shutdown());
+
+  const publicEvents = [];
+  const toWireEvent = (event) => JSON.parse(JSON.stringify(projectPublicDeviceEvent(event)));
+  runtime.subscribe((event) => publicEvents.push(toWireEvent(event)));
+  await runtime.start({ accessToken: 'fixture' });
+
+  function snapshotDevice(event = publicEvents.findLast((entry) => entry.type === 'devices.snapshot')) {
+    assert.deepEqual(event, toWireEvent(runtime.snapshot()));
+    const [first, second] = event.devices;
+    assert.deepEqual(event.devices.map(({ dev_id }) => dev_id), ['A', 'B']);
+    assert.equal(first.name, name);
+    assert.equal(second.name, name);
+    assert.equal(second.jobStatus, '');
+    assert.equal(Object.hasOwn(second, 'jobStatusSource'), false);
+    return first;
+  }
+
+  function assertPublicUpdate({ connectionState, jobStatus, jobStatusSource, progress }) {
+    const { type, device } = publicEvents.at(-1);
+    assert.equal(type, 'device.updated');
+    assert.equal(device.dev_id, 'A');
+    assert.equal(device.connectionState, connectionState);
+    assert.equal(device.jobStatus, jobStatus);
+    assert.equal(device.jobStatusSource, jobStatusSource);
+    assert.equal(device.progress, progress);
+    if (jobStatusSource === null) assert.equal(device.lastJobStatus, jobStatus);
+
+    // A new peer receives the same full device in its initial snapshot.
+    let joined;
+    const unsubscribe = runtime.subscribe((event) => { joined = toWireEvent(event); });
+    unsubscribe();
+    assert.deepEqual(snapshotDevice(joined), device);
+    return device;
+  }
+
+  const report = (print) => mqtt.emit('message', { serialNumber: 'A', payload: { print } });
+  const emitConnection = (type) => mqtt.emit(type, { serialNumber: 'A' });
+
+  assert.equal(snapshotDevice().jobStatusSource, 'cloud');
+  report({ gcode_state: 'RUNNING', mc_percent: 37, gcode_file: 'part.3mf', layer_num: 4, total_layer_num: 20 });
+  const running = { connectionState: 'online', jobStatus: 'printing', jobStatusSource: 'mqtt', progress: 37 };
+  assertPublicUpdate(running);
+  emitConnection('reconnecting');
+  const retired = { ...running, jobStatusSource: null };
+  assertPublicUpdate({ ...retired, connectionState: 'reconnecting' });
+  emitConnection('disconnected');
+  assertPublicUpdate({ ...retired, connectionState: 'offline' });
+  emitConnection('connected');
+  assertPublicUpdate(retired);
+  emitConnection('disconnected');
+  report({ nozzle_temper: 213 });
+  const temperatureOnly = assertPublicUpdate(retired);
+  assert.equal(temperatureOnly.temperature.nozzle, 213);
+  assert.equal(temperatureOnly.filename, 'part.3mf');
+
+  await runtime.refresh({ skipLan: true });
+  const paused = snapshotDevice();
+  assert.equal(paused.connectionState, 'online');
+  assert.equal(paused.jobStatus, 'paused');
+  assert.equal(paused.jobStatusSource, 'cloud');
+
+  report({ gcode_state: 'RUNNING', mc_percent: 39 });
+  assertPublicUpdate({ ...running, progress: 39 });
+});
+
+test('NAS publishes fresh MQTT measures for a cloud job without promoting its job provenance', async (t) => {
+  const inventory = (printStatus) => ({ success: true, devices: [cloudDevice('A', { printStatus })] });
+  const { runtime, mqtt } = createHarness({ cloudResults: [inventory('RUNNING'), inventory('RUNNING'), inventory('PREPARE')] });
+  t.after(() => runtime.shutdown());
+  const publicEvents = [];
+  runtime.subscribe((event) => publicEvents.push(JSON.parse(JSON.stringify(projectPublicDeviceEvent(event)))));
+  await runtime.start({ accessToken: 'fixture' });
+
+  const snapshot = () => projectPublicDeviceEvent(runtime.snapshot()).devices[0];
+  const report = (print) => mqtt.emit('message', { serialNumber: 'A', payload: { print: { command: 'push_status', ...print } } });
+  const connect = (type) => mqtt.emit(type, { serialNumber: 'A' });
+  assert.equal(snapshot().jobStatusSource, 'cloud');
+  assert.equal(Object.hasOwn(snapshot(), 'progressObservedAt'), false);
+  report({ mc_percent: 37, mc_remaining_time: 24 });
+  const { device: measured, type } = publicEvents.at(-1);
+  assert.equal(type, 'device.updated');
+  assert.equal(measured.connectionState, 'online');
+  assert.equal(measured.jobStatus, 'printing');
+  assert.equal(measured.jobStatusSource, 'cloud');
+  assert.equal(measured.progress, 37);
+  assert.equal(measured.progressObservedAt, NOW);
+  assert.equal(measured.remainingMinutesRaw, 24);
+  assert.equal(measured.remainingObservedAt, NOW);
+  await runtime.refresh({ skipLan: true });
+  assert.equal(snapshot().progressObservedAt, NOW);
+  assert.equal(snapshot().remainingObservedAt, NOW);
+
+  connect('disconnected');
+  assert.equal(publicEvents.at(-1).device.progressObservedAt, null);
+  assert.equal(publicEvents.at(-1).device.remainingObservedAt, null);
+  connect('connected');
+  report({ bed_temper: 60, mc_percent: true, mc_remaining_time: ' ' });
+  const { device: warmed } = publicEvents.at(-1);
+  assert.equal(warmed.connectionState, 'online');
+  assert.equal(warmed.jobStatusSource, 'cloud');
+  assert.equal(warmed.progress, 37);
+  assert.equal(warmed.progressObservedAt, null);
+  assert.equal(warmed.remainingObservedAt, null);
+
+  report({ mc_percent: 0 });
+  assert.equal(snapshot().progress, 0);
+  assert.equal(snapshot().progressObservedAt, NOW);
+  assert.equal(snapshot().remainingObservedAt, null);
+  await runtime.refresh({ skipLan: true });
+  assert.equal(snapshot().jobStatus, 'preparing');
+  assert.equal(snapshot().progressObservedAt, null);
+  assert.equal(snapshot().remainingObservedAt, null);
+});
+
+test('metadata rebuilds and a refresh without print status cannot replay a pre-disconnect cloud job', async () => {
+  const inventory = (printStatus) => ({ success: true, devices: [cloudDevice('A', { printStatus })] });
+  const harness = createHarness({ cloudResults: [inventory('RUNNING'), inventory(undefined), inventory('RUNNING')] });
+  await harness.runtime.start({ accessToken: 'fixture' });
+  harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: { gcode_state: 'FINISH', mc_percent: 100 } } });
+  harness.mqtt.emit('reconnecting', { serialNumber: 'A' });
+  harness.mqtt.emit('connected', { serialNumber: 'A' });
+  harness.runtime.updateAccountRemark('legacy', 'Workshop');
+  assert.equal(harness.runtime.getDevice('A').jobStatus, 'finished');
+  await harness.runtime.refresh({ skipLan: true });
+  assert.equal(harness.runtime.getDevice('A').jobStatus, 'finished');
+  await harness.runtime.refresh({ skipLan: true });
+  assert.equal(harness.runtime.getDevice('A').jobStatus, 'printing');
+  assert.equal(harness.runtime.getDevice('A').progress, null);
+});
+
+test('a new NAS session with the same serial cannot publish the previous account task', async () => {
+  const inventory = deferred();
+  const harness = createHarness({ cloudResults: [
+    { success: true, devices: [cloudDevice('A', { printStatus: 'RUNNING' })] }, inventory.promise,
+  ] });
+  await harness.runtime.start({ accounts: [{ accountId: 'old', accessToken: 'fixture-a' }] });
+  harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: { gcode_state: 'RUNNING', gcode_file: 'old-job.3mf' } } });
+  const switching = harness.runtime.start({ accounts: [{ accountId: 'new', accessToken: 'fixture-b' }] });
+  const pending = harness.runtime.snapshot();
+  inventory.resolve({ success: true, devices: [cloudDevice('A')] });
+  await switching;
+  assert.deepEqual(pending.devices, []);
+  const current = harness.runtime.getDevice('A');
+  assert.equal(current.jobStatus, '');
+  assert.ok(!current.filename);
+  assert.deepEqual(current.accountIds, ['new']);
+});
+
+test('a refresh that transfers a serial between disjoint account inventories discards the former task', async () => {
+  const bound = { success: true, devices: [cloudDevice('A')] };
+  const empty = { success: true, devices: [] };
+  const harness = createHarness({ cloudResults: [bound, empty, empty, bound] });
+  await harness.runtime.start({ accounts: [
+    { accountId: 'first', accessToken: 'fixture-one' }, { accountId: 'second', accessToken: 'fixture-two' },
+  ] });
+  harness.mqtt.emit('message', { serialNumber: 'A', payload: { print: {
+    gcode_state: 'RUNNING', gcode_file: 'old.3mf', mc_percent: 31, mc_remaining_time: 24,
+  } } });
+  assert.equal(harness.runtime.getDevice('A').progressObservedAt, NOW);
+  assert.equal(harness.runtime.getDevice('A').remainingObservedAt, NOW);
+  await harness.runtime.refresh({ skipLan: true });
+  const current = harness.runtime.getDevice('A');
+  assert.deepEqual(current.accountIds, ['second']);
+  assert.equal(current.jobStatus, '');
+  assert.equal(current.progress, null);
+  assert.equal(Object.hasOwn(current, 'progressObservedAt'), false);
+  assert.equal(Object.hasOwn(current, 'remainingObservedAt'), false);
+  assert.ok(!current.filename);
 });
 
 test('start threads AbortSignal to cloud and stale cloud completion cannot mutate state', async () => {
@@ -618,11 +888,18 @@ test('reconnects only when mode, credentials, IP, or access code changes', async
   await harness.runtime.start({ accessToken: 'token', username: 'cloud-user' });
   assert.equal(harness.connectCalls.length, 1);
 
-  await harness.runtime.updateDevice('SERIAL_A', { name: 'Renamed' });
+  harness.mqtt.emit('message', { serialNumber: 'SERIAL_A', payload: { print: {
+    gcode_state: 'RUNNING', mc_percent: 31, mc_remaining_time: 24,
+  } } });
+  const renamed = await harness.runtime.updateDevice('SERIAL_A', { name: 'Renamed' });
   assert.equal(harness.connectCalls.length, 1);
-  await harness.runtime.updateDevice('SERIAL_A', { ip: '192.168.1.22' });
+  assert.equal(renamed.progressObservedAt, NOW);
+  assert.equal(renamed.remainingObservedAt, NOW);
+  const local = await harness.runtime.updateDevice('SERIAL_A', { ip: '192.168.1.22' });
   assert.equal(harness.connectCalls.length, 2);
   assert.equal(harness.connectCalls.at(-1).mode, 'local');
+  assert.equal(local.progressObservedAt, null);
+  assert.equal(local.remainingObservedAt, null);
   await harness.runtime.updateDevice('SERIAL_A', { ip: '192.168.1.22' });
   assert.equal(harness.connectCalls.length, 2);
 

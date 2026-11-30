@@ -16,14 +16,14 @@ test('main process wires the protected account store, runtime, and constrained I
   assert.match(main, /getRuntime:\s*getAccountRuntime/);
   assert.match(main, /reconcileConnections:\s*reconcileAccountConnections/);
   assert.match(main, /mqttConnectionManager\.disconnect\(serialNumber\)/);
-  assert.match(main, /cameraSources\.delete\(serialNumber\)/);
+  assert.match(main, /if \(source\.managed && !isCurrentManagedCamera\(source\)\) stopCameraSource\(source\.id\)/);
 });
 
 test('main process resolves serial-only MQTT and camera requests without registering secret-returning legacy handlers', () => {
   const main = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
 
   assert.match(main, /resolveManagedMqttPayload\(getAccountRuntime,\s*payload\)/);
-  assert.match(main, /resolveManagedCameraPayload\(getAccountRuntime,\s*payload\)/);
+  assert.match(main, /resolveManagedCameraPayload\(\(\) => \{\s*runtime = getAccountRuntime\(\);\s*return runtime;\s*\}, payload\)/);
   assert.match(main, /ipcMain\.handle\(['"]mqtt-connect['"]/);
   assert.match(main, /ipcMain\.handle\(['"]camera-start['"]/);
   assert.doesNotMatch(main, /ipcMain\.handle\(['"]cloud-login['"]/);
@@ -31,7 +31,9 @@ test('main process resolves serial-only MQTT and camera requests without registe
   assert.doesNotMatch(main, /require\(['"]\.\/auth-session\.cjs['"]\)/);
 });
 
-test('desktop package includes the account runtime, encrypted device store, and IPC tests', () => {
+test('desktop package includes the account runtime, encrypted device store, and IPC tests', async () => {
+  const { discoverTestFiles } = await import('../scripts/run-tests.mjs');
+  const testFiles = discoverTestFiles();
   for (const file of ['electron/account-runtime.cjs', 'electron/device-credential-store.cjs', 'electron/account-ipc.cjs']) {
     assert.equal(packageJson.build.files.includes(file), true);
   }
@@ -42,6 +44,6 @@ test('desktop package includes the account runtime, encrypted device store, and 
     'electron/preload-accounts.test.cjs',
     'electron/main-account-wiring.test.cjs',
   ]) {
-    assert.match(packageJson.scripts.test, new RegExp(testFile.replaceAll('.', '\\.')));
+    assert.ok(testFiles.includes(testFile));
   }
 });

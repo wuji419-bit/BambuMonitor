@@ -129,6 +129,34 @@ async function assertPending(promise) {
   assert.equal(settled, false);
 }
 
+test('snapshot records pair each JPEG with the opaque revision of its receipt', async (t) => {
+  const manager = createCameraSourceManager({ ChamberImageStreamImpl: FakeChamberStream });
+  t.after(() => manager.shutdown());
+  manager.configure({ serialNumber: 'RECEIPT', name: 'P1S', ip: '192.0.2.5', accessCode: 'fixture' });
+  const delivered = [];
+  const unsubscribe = manager.subscribe('RECEIPT', (frame, frameId) => delivered.push({ frame, frameId }));
+  t.after(unsubscribe);
+  const first = FakeChamberStream.instances.at(-1);
+  const jpeg = Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  first.emit('frame', jpeg);
+  const record = manager.getLatestFrameRecord('RECEIPT');
+  assert.match(record.frameId, /^[a-z0-9-]+$/i);
+  assert.deepEqual(record, delivered[0]);
+  assert.deepEqual(manager.getLatestFrameRecord('RECEIPT'), record);
+  assert.deepEqual(manager.getLatestFrame('RECEIPT'), jpeg);
+  first.emit('frame', Buffer.from(jpeg));
+  assert.notEqual(manager.getLatestFrameRecord('RECEIPT').frameId, record.frameId);
+  assert.deepEqual(manager.getLatestFrameRecord('RECEIPT'), delivered[1]);
+
+  manager.configure({ serialNumber: 'RECEIPT', name: 'P1S', ip: '192.0.2.6', accessCode: 'fixture' });
+  first.emit('frame', jpeg);
+  assert.equal(manager.getLatestFrameRecord('RECEIPT'), null);
+  FakeChamberStream.instances.at(-1).emit('frame', jpeg);
+  const replacement = manager.getLatestFrameRecord('RECEIPT');
+  assert.notEqual(replacement.frameId, delivered[1].frameId);
+  assert.deepEqual(replacement, delivered[2]);
+});
+
 test('bounded JPEG stream parser handles split markers and recovers after oversized data', () => {
   const frames = [];
   const warnings = [];
@@ -181,6 +209,68 @@ function createManager(overrides = {}) {
     ...overrides,
   });
 }
+
+test('expired cached frames are not returned as live and recover on the next frame', async () => {
+  let clock = 1000;
+  const manager = createManager({ now: () => clock, maxFrameAgeMs: 100 });
+  manager.configure({ serialNumber: 'FRESH_A', model: 'P1S', ip: '192.168.1.20', accessCode: 'test' });
+  const release = manager.acquire('FRESH_A');
+  const stream = FakeChamberStream.instances[0];
+  const jpeg = Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  try {
+    stream.emit('frame', jpeg);
+    assert.deepEqual(manager.getLatestFrame('FRESH_A'), jpeg);
+    clock += 101;
+    assert.equal(manager.getLatestFrame('FRESH_A'), null, 'old JPEG data is not a live frame');
+    stream.emit('frame', jpeg);
+    assert.deepEqual(manager.getLatestFrame('FRESH_A'), jpeg);
+    assert.equal(FakeChamberStream.instances.length, 1, 'freshness checks do not create extra printer connections');
+  } finally {
+    release();
+    await manager.shutdown();
+  }
+});
+
+test('silent chamber streams are retired and retried without a new lease for each poll', async () => {
+  const timers = createManualTimers();
+  let clock = 1000;
+  const manager = createManager({ timers, now: () => clock, maxFrameAgeMs: 100 });
+  manager.configure({ serialNumber: 'STALLED', model: 'P1S', ip: '192.168.1.20', accessCode: 'test' });
+  manager.acquire('STALLED');
+  const first = FakeChamberStream.instances[0];
+  first.emit('frame', Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
+  clock += 101;
+  try {
+    timers.runOne(100);
+    assert.equal(first.stopCalls, 1);
+    assert.equal(manager.getLatestFrame('STALLED'), null);
+    assert.equal(timers.count(1000), 1, 'one shared retry, not a retry per consumer');
+    timers.runOne(1000);
+    assert.equal(FakeChamberStream.instances.length, 2);
+    assert.equal(manager.inspect()[0].refs, 1);
+  } finally {
+    await manager.shutdown();
+  }
+  assert.equal(timers.count(), 0, 'shutdown clears frame deadlines as well as retry timers');
+});
+
+test('a silent FFmpeg source also has a bounded first-frame wait', async () => {
+  const timers = createManualTimers();
+  const spawn = createSpawnHarness();
+  const manager = createManager({ timers, spawnImpl: spawn.spawnImpl, maxFrameAgeMs: 100 });
+  manager.configure({ serialNumber: 'STALLED_X', cameraMode: 'rtsps', ip: '192.168.1.40', accessCode: 'test' });
+  manager.acquire('STALLED_X');
+  const child = spawn.calls[0].child;
+  child.kill = function kill(signal) { this.killCalls.push(signal); this.emit('exit', 0); return true; };
+  try {
+    timers.runOne(100);
+    assert.deepEqual(child.killCalls, ['SIGTERM']);
+    assert.equal(timers.count(1000), 1);
+  } finally {
+    await manager.shutdown();
+  }
+  assert.equal(timers.count(), 0);
+});
 
 test('twenty consumers share one chamber-image upstream per normalized serial', () => {
   const manager = createManager();
@@ -320,14 +410,17 @@ test('same configuration is a no-op and changed configuration replaces an active
     accessCode: 'first-secret',
   };
   manager.configure(device);
+  const originalSourceId = manager.getSourceId('SERIAL_A');
   const release = manager.acquire('SERIAL_A');
   const first = FakeChamberStream.instances[0];
 
   assert.equal(manager.configure({ ...device }), false);
+  assert.equal(manager.getSourceId('SERIAL_A'), originalSourceId);
   assert.equal(FakeChamberStream.instances.length, 1);
   assert.equal(first.stopCalls, 0);
 
   assert.equal(manager.configure({ ...device, accessCode: 'second-secret' }), true);
+  assert.notEqual(manager.getSourceId('SERIAL_A'), originalSourceId);
   assert.equal(first.stopCalls, 1);
   assert.equal(FakeChamberStream.instances.length, 2);
   assert.equal(FakeChamberStream.instances[1].startCalls, 1);
@@ -602,6 +695,43 @@ test('external HTTP aborts a stalled request after eight seconds', async () => {
   timers.runOne(8000);
   assert.equal(controllers[0].signal.aborted, true);
   await manager.shutdown();
+});
+
+test('HTTP timeout schedules recovery even if an upstream ignores cancellation', async () => {
+  const timers = createManualTimers();
+  const manager = createManager({ timers, fetchImpl: () => new Promise(() => {}) });
+  manager.configure({ serialNumber: 'HTTP_STUCK', cameraUrl: 'http://camera.test/stalled' });
+  manager.acquire('HTTP_STUCK');
+  try {
+    timers.runOne(8000);
+    assert.equal(manager.inspect()[0].retryScheduled, true, 'abort alone must not leave a permanently owned dead source');
+    timers.runOne(1000);
+    assert.equal(manager.inspect()[0].upstreamStarts, 2);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test('HTTP camera bytes without complete frames cannot reset the frame deadline', async () => {
+  const timers = createManualTimers();
+  const manager = createManager({
+    timers, maxFrameAgeMs: 100,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => 'multipart/x-mixed-replace' },
+      body: { async *[Symbol.asyncIterator]() { yield Buffer.alloc(3); await new Promise(() => {}); } },
+    }),
+  });
+  manager.configure({ serialNumber: 'HTTP_BYTES', cameraUrl: 'http://camera.test/no-frames' });
+  manager.acquire('HTTP_BYTES');
+  await flushPromises();
+  try {
+    timers.runOne(100);
+    assert.equal(manager.inspect()[0].retryScheduled, true);
+    assert.equal(manager.getLatestFrame('HTTP_BYTES'), null);
+    assert.equal(timers.count(8000), 0, 'retiring the source clears its request timer');
+  } finally {
+    await manager.shutdown();
+  }
 });
 
 test('late completion from a replaced HTTP source cannot cancel the current timeout', async () => {

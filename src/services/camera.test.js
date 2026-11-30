@@ -84,10 +84,7 @@ test('only sends the serial number to the NAS camera runtime', () => {
     ip: '192.168.1.2',
     accessCode: '12345678',
   });
-  assert.deepEqual(buildCameraStartPayload({ kind: 'electron', accounts: {} }, source), {
-    serialNumber: 'SERIAL-1',
-    ip: '192.168.1.2',
-  });
+  assert.deepEqual(buildCameraStartPayload({ kind: 'electron', accounts: {} }, source), { serialNumber: 'SERIAL-1' });
 });
 
 test('managed desktop accounts resolve private camera credentials in the main process', () => {

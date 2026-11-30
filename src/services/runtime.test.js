@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createRuntime, mergeRuntimeDevice, replaceRuntimeSnapshot } from './runtime.js';
+import { createRuntime, mergeRuntimeDevice, prepareDesktopInventory, replaceRuntimeSnapshot } from './runtime.js';
+import { reconcilePrinterInventory } from '../utils/deviceInventory.js';
+import { getPrinterJobStatus, getPrinterSummary } from '../utils/printerPresentation.js';
 import { createElectronRuntime } from './electron.js';
 
 test('runtime factory selects Electron without constructing a Web adapter', () => {
@@ -37,6 +39,46 @@ test('server snapshots replace the canonical inventory and updates merge one dev
   assert.deepEqual(mergeRuntimeDevice(merged, { dev_id: 'C', name: 'P1S' }).at(-1), {
     dev_id: 'C', name: 'P1S',
   });
+});
+
+test('runtime clears inherited job evidence when the task or source changes', () => {
+  const running = {
+    dev_id: 'A', jobStatusSource: 'mqtt', jobGeneration: 1, connectionState: 'online',
+    connectionMode: 'cloud', accountIds: ['first', 'second'], jobStatusObservedAt: 100,
+  };
+  assert.equal(mergeRuntimeDevice([running], { dev_id: 'A', accountIds: ['second'] })[0].jobStatusObservedAt, 100);
+  for (const update of [
+    { jobGeneration: 2 }, { connectionMode: 'local' }, { jobStatusSource: 'cloud' },
+    { connectionState: 'reconnecting' }, { accountIds: ['third'] },
+  ]) {
+    const [device] = mergeRuntimeDevice([running], { dev_id: 'A', ...update });
+    assert.equal(device.jobStatusObservedAt ?? null, null);
+  }
+  const [refreshed] = replaceRuntimeSnapshot([running], [{ dev_id: 'A', jobStatusSource: 'mqtt' }]);
+  assert.equal(Object.hasOwn(refreshed, 'jobStatusObservedAt'), false);
+});
+
+test('desktop account refresh after RUNNING keeps live progress, current names and only bound printers', () => {
+  const current = [
+    { dev_id: 'MONITOR_02', name: 'A2L02', jobStatusSource: 'mqtt', status: 'printing', jobStatus: 'printing', connectionState: 'online', progress: 61, temperature: { bed: 60 }, lastTelemetryAt: 500 },
+    { dev_id: 'REMOVED', status: 'printing' },
+  ];
+  const devices = prepareDesktopInventory([
+    { dev_id: 'MONITOR_02', name: 'A2L02', displayName: 'A2L02（新名称）', online: true, printStatus: 'IDLE', accountLabels: ['新名称'] },
+    { dev_id: 'MONITOR_01', name: 'A2L01', online: true, printStatus: 'RUNNING' },
+    { dev_id: 'NEW', name: 'A1mini', online: true },
+  ]);
+  const [live, cloud, unknown] = reconcilePrinterInventory(current, devices);
+  assert.deepEqual([live.dev_id, cloud.dev_id, unknown.dev_id], devices.map(device => device.dev_id));
+  assert.equal(live.name, 'A2L02（新名称）');
+  assert.equal(live.status, 'printing');
+  assert.equal(live.progress, 61);
+  assert.deepEqual(live.temperature, { bed: 60 });
+  assert.equal(live.connectionState, 'online');
+  assert.equal(getPrinterJobStatus(cloud), 'printing');
+  assert.equal(cloud.progress ?? null, null);
+  assert.equal(getPrinterJobStatus(unknown), '');
+  assert.equal(getPrinterSummary([live, cloud, unknown]).printing, 2);
 });
 
 test('runtime inventory consistently promotes the account-qualified display name', () => {

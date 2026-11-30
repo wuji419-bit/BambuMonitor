@@ -70,6 +70,7 @@ contextBridge.exposeInMainWorld('bambuApi', {
     refresh: (payload) => ipcRenderer.invoke('accounts-refresh', payload),
   },
   devices: {
+    updateAddress: (payload) => ipcRenderer.invoke('devices-update-address', payload),
     scanPrinters: () => ipcRenderer.invoke('scan-printers'),
   },
   mqtt: {
@@ -85,6 +86,7 @@ contextBridge.exposeInMainWorld('bambuApi', {
     setStartupEnabled: (payload) => ipcRenderer.invoke('startup-set', payload),
   },
   camera: {
+    takeStartupPrinterName: () => ipcRenderer.invoke('camera-take-startup-printer'),
     start: (payload) => ipcRenderer.invoke('camera-start', payload),
     stop: (payload) => ipcRenderer.invoke('camera-stop', payload),
     stopAll: () => ipcRenderer.invoke('camera-stop-all'),

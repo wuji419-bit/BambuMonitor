@@ -11,6 +11,7 @@ const ACCOUNT_IPC_CHANNELS = Object.freeze({
   reauthenticate: 'accounts-reauthenticate',
   remove: 'accounts-remove',
   refresh: 'accounts-refresh',
+  updateAddress: 'devices-update-address',
 });
 const PUBLIC_ACCOUNT_STATUSES = new Set(['idle', 'refreshing', 'connected', 'invalid', 'error']);
 
@@ -59,8 +60,10 @@ function projectSnapshot(value = {}) {
         const safeIds = projected.accountIds.filter((accountId) => accountIds.has(accountId));
         const safeLabels = projected.accountLabels.filter((label) => accountLabels.has(label));
         const name = text(projected.name) || text(projected.dev_id);
+        const cameraEndpointRevision = text(device?.cameraEndpointRevision);
         return {
           ...projected,
+          ...(/^[a-f0-9]{64}$/.test(cameraEndpointRevision) ? { cameraEndpointRevision } : {}),
           accountIds: safeIds,
           accountLabels: safeLabels,
           displayName: accounts.length > 1 && safeLabels.length
@@ -154,7 +157,11 @@ function registerAccountIpc({
                 });
               }
             }
-            emit(ACCOUNT_CHANGED_CHANNEL, result.snapshot);
+            const visibleSerials = new Set(result.snapshot.devices.map((device) => device.dev_id));
+            const reconnectSerials = plan.reconnectSerials.filter((serial) => visibleSerials.has(serial));
+            emit(ACCOUNT_CHANGED_CHANNEL, reconnectSerials.length
+              ? { ...result.snapshot, reconnectSerials }
+              : result.snapshot);
           }
           return result;
         } catch (error) {
@@ -188,6 +195,7 @@ function registerAccountIpc({
     success: true,
     snapshot: await runtime.refreshAccounts(payload),
   }));
+  handle(ACCOUNT_IPC_CHANNELS.updateAddress, (runtime, payload) => runtime.updateDeviceAddress(payload));
 }
 
 function hasLegacyMqttConnectionData(payload = {}) {
@@ -207,15 +215,15 @@ function resolveManagedMqttPayload(runtimeOrProvider, payload = {}) {
 }
 
 function resolveManagedCameraPayload(runtimeOrProvider, payload = {}) {
-  if (!text(payload.serialNumber) || (text(payload.ip) && text(payload.accessCode))) return { ...payload };
+  if (!text(payload.serialNumber)) return { ...payload };
   const runtime = readRuntime(runtimeOrProvider);
-  const request = {
+  const resolved = runtime?.resolveCameraPayload?.({
     serialNumber: payload.serialNumber,
-    ...(text(payload.ip) ? { ip: text(payload.ip) } : {}),
-  };
-  const resolved = runtime?.resolveCameraPayload?.(request);
-  if (!resolved) throw new Error('No saved camera source for this printer');
-  return resolved;
+    ...(text(payload.legacyIp) ? { legacyIp: text(payload.legacyIp) } : {}),
+  });
+  if (resolved) return resolved;
+  if (!runtime?.hasManagedDevice?.(payload.serialNumber) && text(payload.ip) && text(payload.accessCode)) return { ...payload };
+  throw new Error('No saved camera source for this printer');
 }
 
 module.exports = {

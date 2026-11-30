@@ -11,6 +11,7 @@ import {
 } from './services/notifications';
 import {
   mergeRuntimeDevice,
+  prepareDesktopInventory,
   replaceRuntimeSnapshot,
   runtime as selectedRuntime,
 } from './services/runtime';
@@ -52,19 +53,6 @@ function readCachedPrinterIps() {
   }
 }
 
-function restoreCachedPrinterIps(devices = []) {
-  const cachedIps = readCachedPrinterIps();
-  return devices.map((device) => {
-    if (device.ip) return device;
-    const nameKey = String(device.name || '').trim().toLowerCase().replace(/\s+/g, '');
-    const ip = cachedIps[device.cloudId]
-      || cachedIps[device.dev_id]
-      || cachedIps[device.id]
-      || cachedIps[nameKey];
-    return ip ? { ...device, ip, hasLocalAddress: true } : device;
-  });
-}
-
 function syncCloudDeviceSnapshot(cloudDevices, scannedPrinters = []) {
   const snapshot = buildDeviceSyncSnapshot({
     cloudDevices,
@@ -75,12 +63,15 @@ function syncCloudDeviceSnapshot(cloudDevices, scannedPrinters = []) {
   return snapshot;
 }
 
-function connectCloudPrinters(initialPrinters, token, username = '') {
+function connectCloudPrinters(initialPrinters, token, username = '', reconnectSerials = []) {
+  bambuClient.syncInventory(initialPrinters);
   const existingById = new Map(bambuClient.getAllPrinters().map((printer) => [printer.dev_id, printer]));
+  const managed = !token;
 
   initialPrinters.forEach((printer) => {
     const existing = existingById.get(printer.dev_id);
-    if (existing?.connectionMode === 'cloud' && bambuClient.isConnected(printer.dev_id)) return;
+    if (!reconnectSerials.includes(printer.dev_id) && (managed || existing?.connectionMode === 'cloud')
+      && bambuClient.isConnected(printer.dev_id)) return;
 
     bambuClient.connectCloud({
       authToken: token,
@@ -344,9 +335,10 @@ function ConnectionScreen({
         return;
       }
 
-      const initialPrinters = isElectron && !usesManagedAccounts
-        ? buildDeviceSync(cloudDevices).initialPrinters
-        : replaceRuntimeSnapshot([], cloudDevices);
+      let initialPrinters;
+      if (usesManagedAccounts) initialPrinters = prepareDesktopInventory(cloudDevices, readCachedPrinterIps());
+      else if (isElectron) initialPrinters = buildDeviceSync(cloudDevices).initialPrinters;
+      else initialPrinters = replaceRuntimeSnapshot([], cloudDevices);
 
       setSuccessMsg(isElectron
         ? `已读取 ${cloudDevices.length} 台云端设备，正在通过云端 MQTT 同步实时状态...`
@@ -804,14 +796,16 @@ function App() {
         const result = await runtime.devices.refresh();
         if (deviceSyncGenerationRef.current !== generation) return;
         if (!result?.success) throw new Error(result?.error || '同步设备失败');
-        const refreshedPrinters = restoreCachedPrinterIps(replaceRuntimeSnapshot([], result.devices));
         if (isElectron) {
+          const refreshedPrinters = prepareDesktopInventory(result.devices, readCachedPrinterIps());
           const removedIds = getRemovedPrinterIds(bambuClient.getAllPrinters(), refreshedPrinters);
           await Promise.allSettled(removedIds.map((serialNumber) => bambuClient.disconnect(serialNumber)));
           if (deviceSyncGenerationRef.current !== generation) return;
           connectCloudPrinters(refreshedPrinters, '', '');
+          setPrinters((current) => reconcilePrinterInventory(current, refreshedPrinters));
+        } else {
+          setPrinters(replaceRuntimeSnapshot([], result.devices));
         }
-        setPrinters(refreshedPrinters);
         setLastDeviceSyncAt(result.syncedAt || Date.now());
       } catch (error) {
         if (deviceSyncGenerationRef.current === generation) {
@@ -975,13 +969,15 @@ function App() {
 
     const offSnapshot = runtime.events.onDeviceSnapshot((event) => {
       if (!isCurrent()) return;
-      const nextPrinters = restoreCachedPrinterIps(replaceRuntimeSnapshot([], event.devices));
       if (managedDesktop) {
+        const nextPrinters = prepareDesktopInventory(event.devices, readCachedPrinterIps());
         const removedIds = getRemovedPrinterIds(bambuClient.getAllPrinters(), nextPrinters);
         void Promise.allSettled(removedIds.map((serialNumber) => bambuClient.disconnect(serialNumber)));
-        connectCloudPrinters(nextPrinters, '', '');
+        connectCloudPrinters(nextPrinters, '', '', event.reconnectSerials);
+        setPrinters((current) => reconcilePrinterInventory(current, nextPrinters));
+      } else {
+        setPrinters(replaceRuntimeSnapshot([], event.devices));
       }
-      setPrinters(nextPrinters);
       setLastDeviceSyncAt(event.syncedAt || Date.now());
       setDeviceSyncError('');
     });
@@ -1094,6 +1090,12 @@ function App() {
       return;
     }
 
+    if (runtime.accounts) {
+      const result = await runtime.devices.update(serial, { ip: normalizedIp });
+      if (!result?.success) throw new Error(result?.error || '更新打印机地址失败');
+      return result.message;
+    }
+
     let savedToken = authSessionRef.current?.accessToken || '';
     if (!savedToken && isElectron) {
       const saved = await runtime.auth.getSavedSession();
@@ -1153,6 +1155,7 @@ function App() {
           serial,
           onPrinterUpdate,
           printer.name,
+          printer,
         );
       }
       const cachedIps = cachePrinterAddress(readCachedPrinterIps(), printer, normalizedIp);
@@ -1197,6 +1200,11 @@ function App() {
         printers={printers}
         isPreviewMode={isPreviewMode}
         onUpdateIp={handleUpdateIp}
+        onReconnect={isElectron && runtime.accounts ? (printer) => bambuClient.connectCloud({
+          serialNumber: printer.dev_id,
+          deviceName: printer.name,
+          initialPrinter: printer,
+        }) : undefined}
         onRefreshDevices={() => refreshDeviceInventory({ includeLan: true })}
         isRefreshingDevices={isRefreshingDevices}
         lastDeviceSyncAt={lastDeviceSyncAt}

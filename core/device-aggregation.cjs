@@ -1,6 +1,7 @@
 const { accountLabel } = require('./account-records.cjs');
 
 const OMIT = Symbol('omit');
+const SAFE_JOB_STATUS_SOURCES = new Set(['cloud', 'mqtt', null]);
 const SAFE_DEVICE_SCALAR_FIELDS = Object.freeze([
   'id',
   'dev_id',
@@ -30,8 +31,12 @@ const SAFE_DEVICE_SCALAR_FIELDS = Object.freeze([
   'localMatchSource',
   'status',
   'jobStatus',
+  'jobStatusSource',
+  'jobStatusObservedAt',
+  'jobGeneration',
   'lastJobStatus',
   'progress',
+  'progressObservedAt',
   'timeLeft',
   'fan',
   'speed',
@@ -43,6 +48,7 @@ const SAFE_DEVICE_SCALAR_FIELDS = Object.freeze([
   'errorMessage',
   'remainingMinutesRaw',
   'remainingUpdatedAt',
+  'remainingObservedAt',
   'remainingStatus',
   'lastTelemetryAt',
   'lastUpdatedAt',
@@ -65,8 +71,12 @@ const SAFE_TELEMETRY_SCALAR_FIELDS = Object.freeze([
   'statusSource',
   'status',
   'jobStatus',
+  'jobStatusSource',
+  'jobStatusObservedAt',
+  'jobGeneration',
   'lastJobStatus',
   'progress',
+  'progressObservedAt',
   'timeLeft',
   'fan',
   'speed',
@@ -78,6 +88,7 @@ const SAFE_TELEMETRY_SCALAR_FIELDS = Object.freeze([
   'errorMessage',
   'remainingMinutesRaw',
   'remainingUpdatedAt',
+  'remainingObservedAt',
   'remainingStatus',
   'lastTelemetryAt',
   'lastUpdatedAt',
@@ -147,7 +158,13 @@ function projectScalarFields(value, fields) {
   const projected = {};
   for (const field of fields) {
     if (!Object.hasOwn(value, field)) continue;
-    const child = projectSafeScalar(value[field]);
+    const fieldValue = value[field];
+    if (field === 'jobStatusSource' && !SAFE_JOB_STATUS_SOURCES.has(fieldValue)) continue;
+    if (field === 'jobGeneration' && (!Number.isSafeInteger(fieldValue) || fieldValue <= 0)) continue;
+    const isObservation = field === 'jobStatusObservedAt' || field === 'progressObservedAt' || field === 'remainingObservedAt';
+    if (isObservation && fieldValue !== null
+      && (!Number.isSafeInteger(fieldValue) || fieldValue <= 0 || fieldValue > 8.64e15)) continue;
+    const child = projectSafeScalar(fieldValue);
     if (child !== OMIT) projected[field] = child;
   }
   return projected;

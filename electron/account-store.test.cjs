@@ -593,8 +593,9 @@ test('throws a recoverable error when protected repository data cannot be decryp
   );
 });
 
-test('the desktop package registers the account repository and its tests', () => {
+test('the desktop package registers the account repository and its tests', async () => {
   const packageJson = require('../package.json');
   assert.equal(packageJson.build.files.includes('electron/account-store.cjs'), true);
-  assert.match(packageJson.scripts.test, /electron\/account-store\.test\.cjs/);
+  const { discoverTestFiles } = await import('../scripts/run-tests.mjs');
+  assert.ok(discoverTestFiles().includes('electron/account-store.test.cjs'));
 });

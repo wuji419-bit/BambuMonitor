@@ -1,7 +1,7 @@
 {
   "name": "bambu_monitor",
   "private": true,
-  "version": "1.2.9",
+  "version": "1.2.18",
   "license": "AGPL-3.0-or-later",
   "description": "Bambu Lab / 拓竹桌面打印机悬浮监控工具",
   "author": "Antigravity",
@@ -12,11 +12,12 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "electron:dev": "concurrently -k \"npm run dev\" \"wait-on tcp:5173 && ELECTRON_START_URL=http://localhost:5173 electron .\"",
+    "electron:dev": "node scripts/electron-dev.mjs",
     "electron:build": "npm run build && electron-builder",
     "server": "node server/index.js",
     "server:dev": "concurrently -k \"vite --host 0.0.0.0\" \"node --watch server/index.js\"",
-    "test": "node --test core/account-records.test.cjs core/device-aggregation.test.cjs core/bambu-token.test.cjs core/bambu-cloud.test.cjs core/lan-discovery.test.cjs core/mqtt-options.test.cjs core/mqtt-connection-manager.test.cjs src/utils/publicCapture.test.js src/utils/cameraPresentation.test.js src/utils/printerSync.test.js src/utils/deviceInventory.test.js src/utils/printerPresentation.test.js src/utils/asyncPool.test.js src/utils/cameraFrame.test.js src/utils/cameraStartup.test.js src/utils/mqttConnectionState.test.js src/utils/printTaskStatus.test.js src/utils/printerTelemetry.test.js src/utils/printerIpPrompt.test.js src/utils/miniLayout.test.js src/components/monitor/monitorCss.test.js src/utils/windowDragRegions.test.js src/utils/sessionGeneration.test.js src/utils/generationBoundScan.test.js src/utils/settingsTransaction.test.js src/utils/printerAddress.test.js src/utils/previewMode.test.js src/services/web.test.js src/services/runtime.test.js src/services/bambu.test.js src/services/camera.test.js src/services/notifications.test.js electron/camera-stream.test.cjs electron/safe-console.test.cjs electron/mqtt-options.test.cjs electron/mqtt-ipc-result.test.cjs electron/auth-session.test.cjs electron/account-store.test.cjs electron/device-credential-store.test.cjs electron/account-runtime.test.cjs electron/account-ipc.test.cjs electron/preload-accounts.test.cjs electron/main-account-wiring.test.cjs electron/window-bounds.test.cjs electron/single-instance.test.cjs server/storage.test.js server/config-store.test.js server/session-store.test.js server/http-security.test.js server/logger.test.js server/device-runtime.test.js server/public-device.test.js server/camera-source-manager.test.js server/http-app.test.js server/index.test.js server/healthcheck.test.js",
+    "test": "node scripts/run-tests.mjs",
+    "test:desktop": "node scripts/run-desktop-qa.mjs",
     "test:nas": "node --test core/account-records.test.cjs core/device-aggregation.test.cjs core/bambu-cloud.test.cjs core/lan-discovery.test.cjs core/mqtt-connection-manager.test.cjs server/storage.test.js server/config-store.test.js server/session-store.test.js server/http-security.test.js server/logger.test.js server/device-runtime.test.js server/public-device.test.js server/camera-source-manager.test.js server/http-app.test.js src/services/web.test.js src/utils/printerTelemetry.test.js scripts/docker-smoke.test.mjs scripts/nas-package.test.mjs scripts/nas-release.test.mjs",
     "docker:smoke": "node scripts/docker-smoke.mjs"
   },
@@ -36,15 +37,19 @@
       "node_modules/help-me/**"
     ],
     "files": [
+      "LICENSE",
       "dist/**/*",
       "core/bambu-token.cjs",
       "core/bambu-cloud.cjs",
+      "core/request-timeout.js",
       "core/account-records.cjs",
       "core/device-aggregation.cjs",
       "core/lan-discovery.cjs",
       "core/mqtt-options.cjs",
+      "core/print-report.js",
       "core/mqtt-connection-manager.cjs",
       "electron/main.cjs",
+      "electron/studio-camera-source.cjs",
       "electron/window-bounds.cjs",
       "electron/preload.cjs",
       "electron/auth-session.cjs",
@@ -85,7 +90,7 @@
     "ws": "^8.21.0"
   },
   "overrides": {
-    "ip-address": "10.2.0",
+    "ip-address": "10.7.6",
     "ws": "$ws"
   },
   "devDependencies": {

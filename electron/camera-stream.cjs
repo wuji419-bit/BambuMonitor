@@ -5,6 +5,8 @@ const CHAMBER_IMAGE_PORT = 6000;
 const JPEG_START = Buffer.from([0xff, 0xd8]);
 const JPEG_END = Buffer.from([0xff, 0xd9]);
 const CHAMBER_RECONNECT_MS = 3000;
+const CHAMBER_FIRST_FRAME_TIMEOUT_MS = 16000;
+const CHAMBER_FRAME_TIMEOUT_MS = 10000;
 const DEFAULT_MAX_FRAME_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_BUFFER_BYTES = DEFAULT_MAX_FRAME_BYTES + 64 * 1024;
 
@@ -178,6 +180,10 @@ function createChamberFrameParser({
   };
 }
 
+function isCameraFrameFresh(lastFrameAt, now = Date.now(), maxAgeMs = 10000) {
+  return Number.isFinite(lastFrameAt) && lastFrameAt > 0 && now >= lastFrameAt && now - lastFrameAt <= maxAgeMs;
+}
+
 class ChamberImageStream extends EventEmitter {
   constructor({ host, accessCode }) {
     super();
@@ -187,12 +193,15 @@ class ChamberImageStream extends EventEmitter {
     this.lastFrameAt = 0;
     this.frameCount = 0;
     this._socket = null;
+    this._socketCleanup = null;
+    this._frameTimer = null;
     this._reconnectTimer = null;
     this._stopped = false;
   }
 
   start() {
     this._stopped = false;
+    if (this._socket || this._reconnectTimer) return this;
     this._connect();
     return this;
   }
@@ -203,14 +212,29 @@ class ChamberImageStream extends EventEmitter {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
-    if (this._socket) {
-      try {
-        this._socket.destroy();
-      } catch {
-        // Ignore cleanup races.
-      }
-      this._socket = null;
-    }
+    this._discardSocket(this._socket);
+    this.lastFrame = null;
+    this.lastFrameAt = 0;
+  }
+
+  _discardSocket(socket) {
+    if (!socket || this._socket !== socket) return;
+    this._socket = null;
+    clearTimeout(this._frameTimer);
+    this._frameTimer = null;
+    this._socketCleanup?.();
+    this._socketCleanup = null;
+    try { socket.destroy(); } catch { /* Ignore cleanup races. */ }
+  }
+
+  _armFrameDeadline(socket, timeoutMs = CHAMBER_FRAME_TIMEOUT_MS) {
+    clearTimeout(this._frameTimer);
+    this._frameTimer = setTimeout(() => {
+      if (this._stopped || this._socket !== socket) return;
+      this._discardSocket(socket);
+      this._scheduleReconnect();
+    }, timeoutMs);
+    this._frameTimer.unref?.();
   }
 
   _scheduleReconnect() {
@@ -219,53 +243,60 @@ class ChamberImageStream extends EventEmitter {
       this._reconnectTimer = null;
       this._connect();
     }, CHAMBER_RECONNECT_MS);
+    this._reconnectTimer.unref?.();
   }
 
   _connect() {
-    if (this._stopped) return;
+    if (this._stopped || this._socket) return;
+    let socket;
+    const isCurrent = () => !this._stopped && this._socket === socket;
 
     const parser = createChamberFrameParser({
       onFrame: (frame) => {
+        if (!isCurrent()) return;
         this.lastFrame = frame;
         this.lastFrameAt = Date.now();
         this.frameCount += 1;
+        this._armFrameDeadline(socket);
         this.emit('frame', frame);
       },
-      onWarn: (warning) => this.emit('warn', warning),
+      onWarn: (warning) => { if (isCurrent()) this.emit('warn', warning); },
     });
 
-    const socket = tls.connect({
+    socket = tls.connect({
       host: this.host,
       port: CHAMBER_IMAGE_PORT,
       rejectUnauthorized: false,
       timeout: 8000,
     }, () => {
+      if (!isCurrent()) return;
       socket.write(buildChamberAuthPacket(this.accessCode));
       this.emit('connect');
     });
 
     this._socket = socket;
-    socket.on('data', parser);
-    socket.on('error', (error) => {
-      this.emit('error', error);
-      try {
-        socket.destroy();
-      } catch {
-        // Ignore cleanup races.
-      }
+    const retire = () => {
+      if (!isCurrent()) return false;
+      this._discardSocket(socket);
       this._scheduleReconnect();
-    });
-    socket.on('timeout', () => {
-      try {
-        socket.destroy();
-      } catch {
-        // Ignore cleanup races.
-      }
-      this._scheduleReconnect();
-    });
-    socket.on('close', () => {
-      if (!this._stopped) this._scheduleReconnect();
-    });
+      return true;
+    };
+    const onData = chunk => { if (isCurrent()) parser(chunk); };
+    const onError = error => { if (retire()) this.emit('error', error); };
+    const onClose = () => { retire(); };
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('timeout', onClose);
+    socket.on('close', onClose);
+    this._socketCleanup = () => {
+      socket.removeListener('data', onData);
+      socket.removeListener('error', onError);
+      socket.removeListener('timeout', onClose);
+      socket.removeListener('close', onClose);
+      // A retired TLS socket may report a final error after destroy().
+      socket.on('error', () => {});
+    };
+    this._armFrameDeadline(socket, CHAMBER_FIRST_FRAME_TIMEOUT_MS);
   }
 }
 
@@ -277,4 +308,5 @@ module.exports = {
   createChamberFrameParser,
   createJpegStreamParser,
   isChamberImageCamera,
+  isCameraFrameFresh,
 };

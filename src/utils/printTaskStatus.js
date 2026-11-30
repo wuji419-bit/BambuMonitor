@@ -1,3 +1,5 @@
+import { getGcodeJobStatus } from '../../core/print-report.js';
+
 const DRYING_PATTERNS = [
   /filament[_\s-]*dry/i,
   /drying/i,
@@ -19,21 +21,12 @@ export function getPrintTaskName(data = {}, printer = {}) {
 }
 
 export function mapTelemetryStatus(data = {}, printer = {}) {
-  const gcodeState = String(data.gcode_state || '').toUpperCase();
+  const jobStatus = getGcodeJobStatus(data.gcode_state);
   const taskName = getPrintTaskName(data, printer);
 
-  if (gcodeState === 'RUNNING' && isFilamentDryingTask(taskName)) {
+  if (jobStatus === 'printing' && isFilamentDryingTask(taskName)) {
     return 'drying';
   }
 
-  const stateMap = {
-    RUNNING: 'printing',
-    PAUSE: 'paused',
-    IDLE: 'idle',
-    FINISH: 'finished',
-    FAILED: 'error',
-    PREPARE: 'preparing',
-  };
-
-  return stateMap[gcodeState] || gcodeState.toLowerCase();
+  return jobStatus;
 }

@@ -118,9 +118,9 @@ test('restores private camera credentials when a later desktop session receives 
     serialNumber: 'SERIAL-A', ip: '192.168.1.21',
   }), {
     serialNumber: 'SERIAL-A', dev_id: 'SERIAL-A', name: 'A1mini',
-    ip: '192.168.1.21', accessCode: 'camera-secret',
+    ip: '192.168.1.20', accessCode: 'camera-secret',
   });
-  assert.equal(deviceCredentialStore.get('SERIAL-A').ip, '192.168.1.21');
+  assert.equal(deviceCredentialStore.get('SERIAL-A').ip, '192.168.1.20');
 });
 
 test('account-scoped refresh updates only the selected account and preserves other inventories', async (t) => {
@@ -496,4 +496,27 @@ test('private connection fingerprints change with credentials without exposing t
   assert.equal(JSON.stringify({ before, after }).includes('old-token'), false);
   assert.equal(JSON.stringify({ before, after }).includes('new-token'), false);
   assert.equal(JSON.stringify({ before, after }).includes('private-code'), false);
+});
+
+test('Studio authorization looks up only one device and rejects invalid or removed account owners', async (t) => {
+  const store = createStore(t);
+  const one = store.addAccount({ account: 'a@example.test', accessToken: 'token-a', username: 'user-a' });
+  const two = store.addAccount({ account: 'b@example.test', accessToken: 'token-b', username: 'user-b' });
+  let expireOne = false;
+  const runtime = createAccountRuntime({
+    accountStore: store,
+    cloud: { async listDevices(token) {
+      if (expireOne && token === 'token-a') throw Object.assign(new Error('Invalid test session'), { status: 401 });
+      return { success: true, devices: [{ id: 'serial-shared', name: 'H2D' }] };
+    } },
+    scan: async () => [],
+  });
+  await runtime.refreshAccounts();
+  assert.deepEqual(runtime.getStudioCameraOwnerIds('serial-shared'), [one.accountId, two.accountId]);
+  assert.deepEqual(runtime.getStudioCameraOwnerIds('unbound'), []);
+  expireOne = true;
+  await runtime.refreshAccounts();
+  assert.deepEqual(runtime.getStudioCameraOwnerIds('serial-shared'), [two.accountId]);
+  await runtime.removeAccount(two.accountId);
+  assert.deepEqual(runtime.getStudioCameraOwnerIds('serial-shared'), []);
 });

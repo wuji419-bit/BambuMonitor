@@ -1,6 +1,8 @@
 // Bambu Lab Local LAN Connection
 // MQTT connections now run in main process via IPC for TLS stability in packaged apps
 import { electronDevices, electronEvents, electronMqtt, isElectronEnvironment } from './electron.js';
+import { reconcilePrinterInventory } from '../utils/deviceInventory.js';
+import { retireMqttJob } from '../utils/printerSync.js';
 import {
     applyMqttConnectedState,
     applyMqttDisconnectedState,
@@ -11,6 +13,25 @@ import {
     applyPrinterTelemetry,
     refreshPrinterRemainingTime,
 } from '../utils/printerTelemetry.js';
+
+function connectingPrinter(current, inventory, serialNumber, name, mode) {
+    const [merged] = reconcilePrinterInventory(current ? [current] : [], [{ ...inventory, dev_id: serialNumber }]);
+    const seed = retireMqttJob(merged);
+    const connectionMode = mode ?? seed.connectionMode ?? '';
+    return {
+        progress: null, timeLeft: '--', layer: '', filename: '', ams: null,
+        temperature: { nozzle: 0, bed: 0, chamber: 0 }, fan: 0, speed: 100,
+        ...seed,
+        name: name || seed.name,
+        model: seed.model || 'Unknown',
+        jobStatus: seed.jobStatus || '',
+        status: seed.jobStatus || 'connecting',
+        connectionState: 'connecting',
+        connectionMode,
+        statusSource: connectionMode,
+        errorMsg: '',
+    };
+}
 
 // Scan for printers on local network using SSDP
 // This runs in Electron main process via IPC
@@ -201,7 +222,7 @@ export class BambuClient {
     }
 
     // Connect to local printer via LAN (now via IPC to main process)
-    async connectLocal(ip, accessCode, serialNumber, onUpdate, deviceName = '') {
+    async connectLocal(ip, accessCode, serialNumber, onUpdate, deviceName = '', initialPrinter = {}) {
         if (!isElectronEnvironment()) {
             throw new Error('仅支持桌面版');
         }
@@ -210,26 +231,8 @@ export class BambuClient {
         this.setupIpcListeners();
         const connectionAttempt = this.beginConnectionAttempt(serialNumber);
 
-        // Initialize printer object
-        const printer = {
-            dev_id: serialNumber,
-            ip: ip,
-            name: deviceName || `Bambu Printer (${ip})`,
-            model: 'Unknown',
-            status: 'connecting',
-            jobStatus: '',
-            connectionState: 'connecting',
-            statusSource: 'local',
-            connectionMode: 'local',
-            progress: 0,
-            timeLeft: '--',
-            layer: '',
-            temperature: { nozzle: 0, bed: 0, chamber: 0 },
-            fan: 0,
-            speed: 100,
-            filename: '',
-            ams: null
-        };
+        const printer = connectingPrinter(this.printers.get(serialNumber), { ...initialPrinter, ip }, serialNumber, deviceName, 'local');
+        if (!printer.name) printer.name = `Bambu Printer (${ip})`;
 
         this.printers.set(serialNumber, printer);
         this.callbacks.set(serialNumber, onUpdate);
@@ -255,7 +258,7 @@ export class BambuClient {
         } catch (err) {
             console.error(`[Renderer] MQTT connect error:`, err);
             this.commitConnectionAttempt(serialNumber, connectionAttempt, (current) => ({
-                ...current,
+                ...retireMqttJob(current),
                 status: 'error',
                 connectionState: 'error',
                 statusSource: 'local',
@@ -282,29 +285,12 @@ export class BambuClient {
         this.setupIpcListeners();
         const connectionAttempt = this.beginConnectionAttempt(serialNumber);
 
-        const current = this.printers.get(serialNumber) || {};
-        const printer = {
-            ...current,
-            ...initialPrinter,
-            dev_id: serialNumber,
-            name: deviceName || initialPrinter.name || current.name || `Bambu Printer (${serialNumber})`,
-            model: initialPrinter.model || current.model || 'Unknown',
-            status: initialPrinter.status || current.status || 'connecting',
-            jobStatus: initialPrinter.jobStatus || current.jobStatus || '',
-            connectionState: 'connecting',
-            statusSource: 'cloud',
-            connectionMode: 'cloud',
-            cloudUsername: username || current.cloudUsername || initialPrinter.cloudUsername || '',
-            progress: current.progress ?? initialPrinter.progress ?? 0,
-            timeLeft: current.timeLeft || initialPrinter.timeLeft || '--',
-            layer: current.layer || initialPrinter.layer || '',
-            temperature: current.temperature || initialPrinter.temperature || { nozzle: 0, bed: 0, chamber: 0 },
-            fan: current.fan ?? initialPrinter.fan ?? 0,
-            speed: current.speed ?? initialPrinter.speed ?? 100,
-            filename: current.filename || initialPrinter.filename || '',
-            ams: current.ams || initialPrinter.ams || null,
-            errorMsg: '',
-        };
+        const printer = connectingPrinter(
+            this.printers.get(serialNumber), initialPrinter, serialNumber, deviceName,
+            authToken || username ? 'cloud' : undefined,
+        );
+        if (!printer.name) printer.name = `Bambu Printer (${serialNumber})`;
+        printer.cloudUsername = username || printer.cloudUsername || '';
 
         this.printers.set(serialNumber, printer);
         this.callbacks.set(serialNumber, onUpdate);
@@ -325,7 +311,7 @@ export class BambuClient {
                 this.commitConnectionAttempt(
                     serialNumber,
                     connectionAttempt,
-                    (latest) => applyMqttConnectedState(latest),
+                    (latest) => applyMqttConnectedState(latest, result.mode),
                 );
                 return true;
             }
@@ -334,11 +320,9 @@ export class BambuClient {
         } catch (err) {
             console.error('[Renderer] Cloud MQTT connect error:', err);
             this.commitConnectionAttempt(serialNumber, connectionAttempt, (latest) => ({
-                ...latest,
+                ...retireMqttJob(latest),
                 status: 'error',
                 connectionState: 'error',
-                statusSource: 'cloud',
-                connectionMode: 'cloud',
                 errorMsg: err.message,
             }));
             throw err;
@@ -360,28 +344,24 @@ export class BambuClient {
 
         if (serialNumber) {
             const ownership = this.captureSerialOwnership(serialNumber);
-            this.cancelOwnedAttempt(ownership);
+            this.cleanOwnedSerialState(ownership);
             try {
                 await electronMqtt.disconnect({ serialNumber });
             } finally {
-                this.cleanOwnedSerialState(ownership);
                 if (this.printers.size === 0) this.stopCountdownTimer();
             }
         } else {
             const ownership = this.captureAllOwnership();
             for (const serial of ownership.serials) {
-                this.cancelOwnedAttempt(serial);
+                this.cleanOwnedSerialState(serial);
+            }
+            if (this.globalUpdateCallbackOwner === ownership.globalCallback) {
+                this.globalUpdateCallback = null;
+                this.globalUpdateCallbackOwner = null;
             }
             try {
                 await electronMqtt.disconnectAll();
             } finally {
-                for (const serial of ownership.serials) {
-                    this.cleanOwnedSerialState(serial);
-                }
-                if (this.globalUpdateCallbackOwner === ownership.globalCallback) {
-                    this.globalUpdateCallback = null;
-                    this.globalUpdateCallbackOwner = null;
-                }
                 if (this.printers.size === 0) this.stopCountdownTimer();
             }
         }
@@ -390,7 +370,7 @@ export class BambuClient {
     isConnected(serialNumber) {
         const printer = this.printers.get(serialNumber);
         if (!printer) return false;
-        if (['offline', 'error'].includes(printer.connectionState)) return false;
+        if (printer.connectionState) return ['connecting', 'online', 'reconnecting'].includes(printer.connectionState);
         return isReusableMqttConnectionStatus(printer.status);
     }
 
@@ -425,6 +405,13 @@ export class BambuClient {
     // Get all connected printers (for initializing App state after view switch)
     getAllPrinters() {
         return Array.from(this.printers.values()).map(p => ({ ...p }));
+    }
+
+    syncInventory(printers) {
+        const existing = printers.filter((printer) => this.printers.has(printer.dev_id));
+        for (const printer of reconcilePrinterInventory([...this.printers.values()], existing)) {
+            this.printers.set(printer.dev_id, printer);
+        }
     }
 
     // Set callbacks for all printers at once (for view switch)

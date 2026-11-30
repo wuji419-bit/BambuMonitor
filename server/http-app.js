@@ -19,6 +19,7 @@ import { projectPublicDeviceEvent } from './public-device.js';
 const JSON_TYPE = 'application/json; charset=utf-8';
 const SESSION_COOKIE = 'bambu_session';
 const STREAM_BOUNDARY = 'bambuframe';
+const CAMERA_SOURCE_HEADER = 'X-Bambu-Source-Id';
 const READINESS_PUBLIC_CODES = new Map([
   ['storage-unavailable', 'STORAGE_UNAVAILABLE'],
 ]);
@@ -940,6 +941,12 @@ export function createHttpApp(deps = {}) {
     return apiError(503, 'CAMERA_UNAVAILABLE', 'Camera is unavailable');
   }
 
+  function setCameraSourceHeader(res, sourceId) {
+    if (typeof sourceId === 'string' && /^[\w-]{1,128}$/.test(sourceId)) {
+      res.setHeader(CAMERA_SOURCE_HEADER, sourceId);
+    }
+  }
+
   function canonicalCamera(serial) {
     let privateConfig;
     let settings;
@@ -998,22 +1005,33 @@ export function createHttpApp(deps = {}) {
     req.once('aborted', abort);
     res.once('close', abort);
     res.once('error', abort);
-    const sendFrame = (frame) => {
+    const sendFrame = (frame, frameId) => {
       const copy = Buffer.isBuffer(frame) ? Buffer.from(frame) : null;
-      if (cleaned || !copy || copy.length < 1 || copy.length > limits.maxFrameBytes) return;
+      if (cleaned || !copy || copy.length < 1 || copy.length > limits.maxFrameBytes) return false;
       cleanup();
       res.writeHead(200, {
         'Content-Type': 'image/jpeg',
         'Content-Length': copy.length,
         'Cache-Control': 'no-store',
+        ...(typeof frameId === 'string' && /^[\w-]{1,128}$/.test(frameId) ? { 'X-Bambu-Frame-Id': frameId } : {}),
       });
       res.end(copy);
+      return true;
     };
-    const latest = cameraManager.getLatestFrame(serial);
-    if (latest) return sendFrame(latest);
+    const latest = cameraManager.getLatestFrameRecord
+      ? cameraManager.getLatestFrameRecord(serial)
+      : { frame: cameraManager.getLatestFrame(serial) };
+    if (latest && sendFrame(latest.frame, latest.frameId)) return;
     let subscription;
     try {
-      subscription = cameraManager.subscribe(serial, sendFrame);
+      subscription = cameraManager.subscribe(serial, sendFrame, {
+        onSourceChange(sourceId) {
+          if (cleaned) return;
+          cleanup();
+          setCameraSourceHeader(res, sourceId);
+          sendFailure(res, 409, 'CAMERA_SOURCE_CHANGED', 'Camera source changed');
+        },
+      });
     } catch {
       cleanup();
       throw apiError(503, 'CAMERA_UNAVAILABLE', 'Camera is unavailable');
@@ -1089,7 +1107,15 @@ export function createHttpApp(deps = {}) {
     });
     res.flushHeaders?.();
     try {
-      unsubscribe = normalizeRelease(cameraManager.subscribe(serial, writeFrame));
+      unsubscribe = normalizeRelease(cameraManager.subscribe(serial, writeFrame, {
+        onSourceChange() {
+          if (cleaned) return;
+          cleanup();
+          // End this response even if its socket has old multipart bytes queued.
+          res.destroy();
+        },
+      }));
+      if (cleaned) unsubscribe();
     } catch {
       cleanup();
       res.destroy();
@@ -1103,6 +1129,7 @@ export function createHttpApp(deps = {}) {
     assertOrigin(req, trustProxy, { optional: true });
     const requested = decodeSegment(match[1]);
     const { canonical } = canonicalCamera(requested);
+    setCameraSourceHeader(res, cameraManager.getSourceId?.(canonical));
     if (match[2] === 'frame') return cameraFrame(req, res, canonical, auth);
     return cameraStream(req, res, canonical);
   }

@@ -1,10 +1,62 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCameraAddressLabel, buildCameraCardPresentation, cameraFitReducer, cameraRetryLabel, nextCameraFit, shouldClearCameraZoom } from './cameraPresentation.js';
+import {
+  buildCameraAddressLabel, buildCameraCardPresentation, cameraFitReducer, cameraRetryLabel,
+  cameraStartupPresentationState, formatCameraReceiptAge, nextCameraFit, shouldClearCameraZoom,
+} from './cameraPresentation.js';
+
+test('stale camera presentation reports elapsed frame age instead of ready', () => {
+  const presentation = buildCameraCardPresentation({ imageState: { status: 'stale', lastFrameAt: 1000 }, now: 7000 });
+  assert.equal(presentation.label, '画面中断');
+  assert.match(presentation.message, /6 秒/);
+  assert.equal(presentation.showRetry, true);
+});
 
 test('presents ready custom and automatic cameras truthfully', () => {
-  assert.deepEqual(buildCameraCardPresentation({ imageState: { status: 'ready' }, customUrl: 'http://camera' }), { label: '自定义', message: '', showRetry: false });
-  assert.equal(buildCameraCardPresentation({ imageState: { status: 'ready' } }).label, '有画面');
+  const imageState = { status: 'ready' };
+  const custom = buildCameraCardPresentation({ imageState, customUrl: 'http://camera' });
+  assert.equal(custom.label, '自定义画面');
+  assert.equal(custom.freshness, '更新情况未知');
+  const image = buildCameraCardPresentation({ imageState });
+  assert.equal(image.label, '有画面');
+  assert.equal(image.freshness, '更新情况未知');
+});
+
+test('identifies a displayed snapshot even when a custom source was configured', () => {
+  const snapshot = buildCameraCardPresentation({ imageState: { status: 'ready' }, isSnapshot: true, customUrl: 'http://camera' });
+  assert.equal(snapshot.label, '快照');
+  assert.equal(snapshot.freshness, undefined);
+});
+
+test('only an observed managed stream claims frames are updating', () => {
+  const ready = buildCameraCardPresentation({ imageState: { status: 'ready' }, isMjpeg: true });
+  assert.equal(ready.label, '画面更新中');
+  assert.equal(ready.freshness, undefined);
+  assert.equal(buildCameraCardPresentation({ imageState: { status: 'stale' }, isMjpeg: true }).label, '画面中断');
+});
+
+test('a backward wall clock cannot turn a stale timestamp into a fresh receipt', () => {
+  const presentation = buildCameraCardPresentation({ imageState: { status: 'stale', lastFrameAt: 7000 }, now: 1000 });
+  assert.equal(presentation.label, '画面中断');
+  assert.doesNotMatch(presentation.message, /0 秒|刚刚/);
+});
+
+test('only a known receipt gets a localized age', () => {
+  assert.equal(formatCameraReceiptAge(null, 500), '');
+  assert.equal(formatCameraReceiptAge(500, 100), '');
+  assert.equal(formatCameraReceiptAge(0, 500), '不到 1 秒前');
+  assert.equal(formatCameraReceiptAge(500, 7300), '6 秒前');
+  assert.equal(formatCameraReceiptAge(500, 120_500), '2 分钟前');
+  assert.equal(formatCameraReceiptAge(500, 7_200_500), '2 小时前');
+});
+
+test('a new view uses startup feedback without inheriting another view’s observations', () => {
+  assert.equal(cameraStartupPresentationState({ status: 'ready' }), undefined);
+  assert.equal(cameraStartupPresentationState({ status: 'error', observedByMedia: true }), undefined);
+  assert.equal(cameraStartupPresentationState({ status: 'stale', observedByMedia: true, lastFrameAt: 2000 }), undefined);
+  assert.equal(cameraStartupPresentationState({ status: 'stale', lastFrameAt: 2000 })?.lastFrameAt, undefined);
+  const startup = { status: 'error', message: '需要本地 IP 和访问码' };
+  assert.equal(cameraStartupPresentationState(startup), startup);
 });
 
 test('presents pending, manual, error, and no-IP states', () => {

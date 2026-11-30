@@ -1,0 +1,273 @@
+.device-activity {
+  --activity-ink: #f6f3ee;
+  --activity-muted: #bdb6ae;
+  --activity-accent: #ff994f;
+  --activity-status: #ffc59e;
+  --activity-track-top: #655749;
+  --activity-track-bottom: #4e433a;
+  --activity-fill-top: #ffb378;
+  --activity-fill-bottom: #ee853e;
+  --activity-number-font: "Bahnschrift", "DIN Alternate", "Arial Narrow", "Segoe UI", sans-serif;
+  position: relative;
+  display: grid;
+  align-items: center;
+  gap: 5px 10px;
+  container-type: inline-size;
+  min-width: 0;
+  direction: ltr;
+}
+
+.device-activity[data-tone="quiet"] { --activity-status: var(--activity-muted); }
+.device-activity[data-tone="warning"] {
+  --activity-status: #ffd18b;
+  --activity-accent: #ffd18b;
+  --activity-fill-top: #ffe2a9;
+  --activity-fill-bottom: #dda359;
+}
+.device-activity[data-tone="critical"] { --activity-status: #ffa29a; }
+.device-activity[data-tone="complete"],
+.device-activity[data-waiting="true"] { --activity-status: #8ceec1; }
+
+.device-activity__status {
+  color: var(--activity-status);
+  font-size: 13px;
+}
+.device-activity:is([data-job="printing"], [data-job="paused"], [data-job="preparing"], [data-job="drying"], [data-job="error"]) .device-activity__status::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.device-activity[data-job="error"] .device-activity__status::before {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+.device-activity__readouts {
+  align-items: baseline;
+  color: var(--activity-ink);
+}
+.device-activity__value {
+  display: grid;
+  position: relative;
+  align-items: baseline;
+  overflow: hidden;
+  padding: .025em .035em .05em 0;
+  color: var(--activity-accent);
+  font-family: var(--activity-number-font);
+  font-weight: 650;
+  line-height: 1;
+}
+.device-activity__value > span { display: block; transform-origin: center center; }
+.device-activity__value-old {
+  position: absolute;
+  inset: .025em auto auto 0;
+  opacity: 0;
+}
+.device-activity__value small { margin-inline-start: .09em; font-size: .44em; }
+.device-activity__value-old > span:not(:empty) + small::before { content: "%"; }
+.device-activity__estimate { color: var(--activity-muted); white-space: nowrap; }
+.device-activity__estimate .device-activity__eta-time {
+  color: var(--activity-ink);
+  font: 650 20px/1 var(--activity-number-font);
+  letter-spacing: -.025em;
+}
+.device-activity__eta-time small {
+  margin-inline: .21em .35em;
+  font: 600 .53em/1 "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  letter-spacing: 0;
+}
+.device-activity__eta-time small:last-child { margin-inline-end: 0; }
+.device-activity__awaiting { color: #d9e4dd; }
+
+.device-activity--full[data-measured="true"] .device-activity__readouts {
+  align-items: flex-end;
+  gap: clamp(8px, 4.8cqi, 32px);
+  padding: 3px 0 4px;
+}
+.device-activity--full .device-activity__value { font-size: clamp(34px, 16cqi, 106px); }
+.device-activity--full .device-activity__estimate { padding-block-end: clamp(4px, 1.65cqi, 11px); }
+.device-activity--full .device-activity__eta-time { font-size: clamp(16px, 5cqi, 36px); }
+
+.activity-rail {
+  --activity-minor-step: 2%;
+  --activity-major-step: 10%;
+  --activity-label-step: 20%;
+  --activity-mark: .84%;
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  height: clamp(29px, 12cqi, 79px);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  mask-image: none;
+  isolation: isolate;
+  pointer-events: none;
+}
+.activity-rail__ticks {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(0deg, var(--activity-track-bottom), var(--activity-track-top));
+  mask-image:
+    repeating-linear-gradient(90deg, #000 0 var(--activity-mark), transparent var(--activity-mark) var(--activity-minor-step)),
+    repeating-linear-gradient(90deg, #000 0 var(--activity-mark), transparent var(--activity-mark) var(--activity-major-step)),
+    repeating-linear-gradient(90deg, #000 0 var(--activity-mark), transparent var(--activity-mark) var(--activity-label-step)),
+    linear-gradient(90deg, transparent calc(100% - var(--activity-mark)), #000 calc(100% - var(--activity-mark)));
+  mask-size: 100% 66%, 100% 83%, 100% 100%, 100% 100%;
+  mask-position: left bottom;
+  mask-repeat: no-repeat;
+}
+.activity-rail__fill {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 calc(100% - var(--activity-position)) 0 0);
+  background: linear-gradient(0deg, var(--activity-fill-bottom), var(--activity-fill-top));
+}
+.activity-rail__edge {
+  display: block;
+  position: absolute;
+  inset: auto auto 0 var(--activity-position);
+  width: 0;
+  height: 81%;
+  transform: none;
+  opacity: 1;
+  background: none;
+  pointer-events: none;
+}
+.activity-rail__edge::before,
+.activity-rail__edge > span {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 -1px;
+  width: 2px;
+  background: #ffd0a1;
+}
+.activity-rail[aria-valuenow="0"] .activity-rail__edge::before { background: var(--activity-track-top); }
+.activity-rail__edge > span {
+  inset-inline-start: -7px;
+  width: 14px;
+  background: linear-gradient(90deg, transparent, #fff0cd, transparent);
+  opacity: 0;
+}
+.activity-rail__scale {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) 0;
+  margin-top: 2px;
+  color: var(--activity-muted);
+  font: 11px/1 var(--activity-number-font);
+  font-variant-numeric: tabular-nums;
+}
+.activity-rail__scale span { width: max-content; transform: translateX(-50%); }
+.activity-rail__scale span:first-child { transform: none; }
+.activity-rail__scale span:last-child { transform: translateX(-100%); }
+
+.device-activity--full[data-waiting="true"] {
+  grid-template: "status" auto "awaiting" auto "illustration" auto / minmax(0, 1fr);
+  align-content: start;
+  gap: 7px 0;
+  min-height: 0;
+  padding: 0;
+}
+.device-activity--full[data-waiting="true"]:has(.device-activity__readouts) {
+  grid-template-areas: "status" "awaiting" "illustration" "estimate";
+}
+.device-activity--full[data-waiting="true"] .device-activity__status { align-self: auto; font-size: 13px; }
+.device-activity--full .device-activity__awaiting { font-size: 13px; }
+.device-activity--full[data-waiting="true"] .device-activity__readouts { padding-top: 2px; }
+.device-printing-illustration {
+  grid-area: illustration;
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  width: 100%;
+  justify-self: stretch;
+  justify-items: start;
+  color: #afc8bd;
+  pointer-events: none;
+}
+.device-printing-illustration svg { display: block; width: 100%; max-height: 154px; }
+.device-printing-illustration small { font-size: 11px; }
+.device-printing-illustration__bed { fill: #1d382d; stroke: #68aa8d; stroke-width: 2.4; stroke-linejoin: round; }
+.device-printing-illustration__wall { stroke: #70bf9a; stroke-width: 2; stroke-linejoin: round; }
+.device-printing-illustration use { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.device-printing-illustration__base { stroke-width: 3.4; }
+.device-printing-illustration__trace {
+  stroke: #b6f8d4;
+  stroke-width: 3.4;
+  stroke-dasharray: 1000 1000;
+  opacity: 0;
+}
+.device-printing-illustration__tip {
+  stroke: #ecfff0;
+  stroke-width: 5.5;
+  stroke-dasharray: 4 3000;
+  filter: drop-shadow(0 0 3px #91ffbf);
+  opacity: 0;
+}
+
+.device-activity--compact[data-measured="true"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "status readout" "rail rail";
+}
+.device-activity--compact .device-activity__status { grid-area: status; }
+.device-activity--compact .device-activity__readouts { grid-area: readout; gap: 9px; }
+.device-activity--compact .device-activity__value { font-size: clamp(24px, 8cqi, 36px); }
+.device-activity--compact .device-activity__eta-time { font-size: 16px; }
+.device-activity--compact .activity-rail {
+  grid-area: rail;
+  height: 23px;
+  --activity-minor-step: 4%;
+  --activity-label-step: 20%;
+  --activity-mark: 1.2%;
+}
+
+.device-activity--mini .device-activity__value { font-size: 24px; }
+.device-activity--mini .device-activity__eta-time { font-size: 13px; }
+.device-activity--mini .activity-rail {
+  height: 12px;
+  --activity-minor-step: 5%;
+  --activity-label-step: 25%;
+  --activity-mark: 1.55%;
+}
+.device-activity--mini > .mini-progress[aria-hidden="true"] {
+  grid-column: 1 / -1;
+  height: 2px;
+  background: #48433a;
+  pointer-events: none;
+}
+
+:is(.device-activity--compact, .device-activity--mini)[data-waiting="true"] {
+  grid-template: "status illustration" auto "awaiting illustration" auto / minmax(0, 1fr) minmax(42px, 36%);
+  row-gap: 1px;
+}
+:is(.device-activity--compact, .device-activity--mini)[data-waiting="true"]:has(.device-activity__readouts) {
+  grid-template-areas: "status illustration" "awaiting illustration" "readout illustration";
+}
+:is(.device-activity--compact, .device-activity--mini)[data-waiting="true"] .device-activity__status { grid-area: status; }
+:is(.device-activity--compact, .device-activity--mini)[data-waiting="true"] .device-activity__awaiting { grid-area: awaiting; }
+:is(.device-activity--compact, .device-activity--mini)[data-waiting="true"] .device-activity__readouts { grid-area: readout; }
+.device-activity--compact .device-printing-illustration svg { height: 43px; }
+.device-activity--mini .device-printing-illustration svg { height: 29px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .device-activity__value-old,
+  .device-activity__pulse,
+  .activity-rail__edge > span,
+  .device-printing-illustration__trace,
+  .device-printing-illustration__tip { display: none; }
+}
+
+@media (forced-colors: active) {
+  .device-activity { --activity-ink: CanvasText; --activity-muted: CanvasText; --activity-accent: CanvasText; --activity-status: CanvasText; }
+  .activity-rail { forced-color-adjust: none; }
+  .activity-rail__ticks { background: GrayText; }
+  .activity-rail__fill { background: Highlight; }
+  .activity-rail__edge::before { background: Highlight; }
+  .activity-rail[aria-valuenow="0"] .activity-rail__edge::before { background: GrayText; }
+  .device-printing-illustration__bed { fill: Canvas; stroke: CanvasText; }
+  .device-printing-illustration__wall,
+  .device-printing-illustration__base { stroke: CanvasText; }
+}

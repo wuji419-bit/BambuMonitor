@@ -1,9 +1,29 @@
 import React, { useEffect, useReducer, useRef } from 'react';
 import { Minimize2, Scan } from 'lucide-react';
-import { CameraMedia } from './CameraWorkspace';
-import { cameraFitReducer } from '../../utils/cameraPresentation';
+import { CameraFreshness, CameraMedia, CameraRecovery } from './CameraWorkspace';
+import { STUDIO_CAMERA_LABEL } from '../../services/camera';
+import { buildCameraCardPresentation, cameraFitReducer, cameraRetryLabel } from '../../utils/cameraPresentation';
 
-export default function CameraZoom({ zoomState, imageKey, imageState, customUrl, showRawAddress = true, onClose, onImageStateChange }) {
+function CameraZoomBody({ zoomState, stream, customUrl, media, state, readReceipt, retryMedia, onRetry }) {
+  const presentation = buildCameraCardPresentation({
+    imageState: state, customUrl, isSnapshot: zoomState.isSnapshotStream, isMjpeg: zoomState.isMjpegStream,
+    isStudio: zoomState.isStudioSource, hasIp: Boolean(zoomState.ip), stream: stream || { success: zoomState.canRender },
+  });
+  return <>
+    {media}
+    {state?.status === 'loading' ? <div className="camera-media__waiting">{zoomState.canRender
+      ? (zoomState.isStudioSource ? '等待 Studio 直播首帧…' : (zoomState.isMjpegStream ? '等待摄像头首帧…' : '等待摄像头画面…'))
+      : presentation.message}</div> : null}
+    {presentation.showRetry ? <CameraRecovery
+      message={presentation.message}
+      label={cameraRetryLabel({ name: zoomState.title })}
+      onRetry={zoomState.isStudioSource ? onRetry : retryMedia}
+    /> : null}
+    <CameraFreshness state={state} presentation={presentation} readReceipt={readReceipt} />
+  </>;
+}
+
+export default function CameraZoom({ zoomState, stream, imageKey, imageState, customUrl, showRawAddress = true, onClose, onRetry, onImageStateChange }) {
   const dialogRef = useRef(null);
   const closeButtonRef = useRef(null);
   const [fitState, dispatchFit] = useReducer(cameraFitReducer, { imageKey, fit: 'contain' });
@@ -38,15 +58,18 @@ export default function CameraZoom({ zoomState, imageKey, imageState, customUrl,
     };
   }, []);
   const fit = fitState.imageKey === imageKey ? fitState.fit : 'contain';
-  if (!zoomState?.canZoom) return null;
+  if (!zoomState) return null;
   return <section ref={dialogRef} className="camera-zoom" data-camera-purpose="zoom" role="dialog" aria-modal="true" aria-label={`${zoomState.title} 放大预览`} tabIndex={-1}>
     <header className="camera-zoom__titlebar">
-      <div className="camera-zoom__identity"><strong>{zoomState.title}</strong><span>{showRawAddress && zoomState.ip ? `IP ${zoomState.ip}` : '实时摄像头预览'}</span></div>
+      <div className="camera-zoom__identity"><strong>{zoomState.title}</strong><span>{zoomState.isStudioSource ? STUDIO_CAMERA_LABEL : (showRawAddress && zoomState.ip ? `IP ${zoomState.ip}` : '摄像头预览')}</span></div>
       <div className="camera-zoom__actions">
         <button type="button" onClick={() => dispatchFit({ type: 'toggle' })} title={fit === 'contain' ? '铺满画面' : '完整显示'} aria-label={fit === 'contain' ? '铺满画面' : '完整显示'}><Scan size={17} /></button>
         <button ref={closeButtonRef} type="button" onClick={onClose} title="关闭放大预览" aria-label="关闭放大预览"><Minimize2 size={17} /></button>
       </div>
     </header>
-    <div className="camera-zoom__body"><CameraMedia zoomState={zoomState} imageKey={imageKey} title={zoomState.title} imageState={imageState} customUrl={customUrl} fit={fit} onImageStateChange={onImageStateChange} /></div>
+    <div className="camera-zoom__body">
+      <CameraMedia zoomState={zoomState} imageKey={imageKey} title={zoomState.title} imageState={imageState} customUrl={customUrl}
+        fit={fit} onImageStateChange={onImageStateChange} layout={CameraZoomBody} layoutProps={{ zoomState, stream, customUrl, onRetry }} />
+    </div>
   </section>;
 }

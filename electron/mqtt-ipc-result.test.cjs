@@ -36,3 +36,10 @@ test('preserves the existing renderer failure shape when the manager rejects', a
   assert.deepEqual(result, { success: false, error: 'MQTT connection failed' });
   assert.equal(logs.length, 1);
 });
+
+test('a resolved local route exposes only its transport mode and serial', async () => {
+  const result = await connectMqttForRenderer({ connect: async () => ({ serialNumber: 'SERIAL' }) }, {
+    mode: 'local', serialNumber: 'SERIAL', accessCode: 'fixture', ip: '192.0.2.9',
+  });
+  assert.deepEqual(result, { success: true, serialNumber: 'SERIAL', mode: 'local' });
+});

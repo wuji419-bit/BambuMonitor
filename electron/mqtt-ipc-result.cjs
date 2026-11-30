@@ -1,7 +1,9 @@
 async function connectMqttForRenderer(manager, payload = {}, logger) {
   try {
     const result = await manager.connect(payload);
-    return { success: true, serialNumber: result.serialNumber };
+    const response = { success: true, serialNumber: result.serialNumber };
+    if (payload.mode === 'local' || payload.mode === 'cloud') response.mode = payload.mode;
+    return response;
   } catch (error) {
     const message = error?.message || 'MQTT connection failed';
     if (logger && typeof logger.error === 'function') {
